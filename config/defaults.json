@@ -1,0 +1,34 @@
+{
+  "browsers": [
+    {
+      "name": "brave",
+      "userDataDir": "~/Library/Application Support/BraveSoftware/Brave-Browser",
+      "enabled": true
+    },
+    {
+      "name": "chrome",
+      "userDataDir": "~/Library/Application Support/Google/Chrome",
+      "enabled": false
+    }
+  ],
+  "storage": {
+    "dbPath": "./recall.db"
+  },
+  "capture": {
+    "maxBodySizeBytes": 524288,
+    "maxWsPayloadBytes": 65536,
+    "axSnapshotDebounceMs": 500,
+    "captureInteractions": true,
+    "captureAx": true,
+    "captureNetwork": true,
+    "captureCookies": true,
+    "captureWebSockets": true,
+    "jsFallbackEnabled": false,
+    "excludeDomains": [],
+    "excludeUrlPatterns": []
+  },
+  "health": {
+    "port": 7331,
+    "logLevel": "info"
+  }
+}

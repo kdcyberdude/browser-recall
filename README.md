@@ -1,0 +1,294 @@
+# Recall
+
+A local browser activity recorder daemon — captures everything your browser does into a queryable SQLite database.
+
+## What Recall Does
+
+Recall connects to a running Chromium-based browser via the Chrome DevTools Protocol (CDP) and silently records a rich, structured log of all browser activity:
+
+- **Page navigations** — every URL visited, with timestamps and titles
+- **Network traffic** — HTTP requests and responses, with headers and response bodies (up to a configurable limit)
+- **DOM interactions** — clicks, form fills, and keyboard shortcuts, with element context
+- **Accessibility snapshots** — periodic captures of the full AX tree, diff-able across interactions
+- **Cookies** — full cookie jar snapshots on auth events and at regular intervals
+- **WebSocket messages** — bidirectional frame capture with payload storage
+- **Correlations** — inferred causal links between user interactions and network requests
+
+All data lands in a local SQLite database you own entirely. No cloud, no telemetry.
+
+## Architecture
+
+```
+  Browser (CDP remote debugging)
+        │  ws://127.0.0.1:<port>
+        ▼
+  ┌─────────────────────────────────────────────────────────────┐
+  │  BrowserWatcher  ─── discovers browsers via DevToolsActivePort
+  │       │  browser-connected / browser-disconnected events
+  │       ▼
+  │  TargetSessionManager  ─── attaches to page/iframe targets
+  │       │  target-attached / session-event forwarding
+  │       ▼
+  │  ┌────────────┐  ┌──────────────┐  ┌──────────────────┐
+  │  │ Network    │  │ Navigation   │  │  Interaction     │
+  │  │ Inspector  │  │ Tracker      │  │  Logger          │
+  │  └────┬───────┘  └──────┬───────┘  └──────┬───────────┘
+  │       │                 │                  │
+  │       ▼                 ▼                  ▼
+  │  ┌─────────────────────────────────────────────┐
+  │  │           CorrelationEngine                 │
+  │  └─────────────────────────────────────────────┘
+  │       │
+  │  ┌────┴──────────────────┐
+  │  │  CookieHarvester      │
+  │  │  AXSnapshotter        │
+  │  └───────────────────────┘
+  │       │
+  │       ▼
+  │  SQLite DB (recall.db)
+  │       │
+  │  Health Server :7331
+  └─────────────────────────────────────────────────────────────┘
+```
+
+## Features
+
+| Phase | Feature | Status |
+|-------|---------|--------|
+| **0** | Project scaffold — DB schema, health server, storage writers | ✅ Done |
+| **1** | Browser discovery and CDP connection (`BrowserWatcher`) | ✅ Done |
+| **2** | Target session lifecycle — attach/detach, CDP client | ✅ Done |
+| **3** | Network request/response capture with body retrieval | ✅ Done |
+| **4** | Page navigation recording (`page_visits` table) | ✅ Done |
+| **5** | Accessibility snapshots + interaction logging (click/fill/keypress) | ✅ Done |
+| **6** | Correlation engine — links interactions to network requests | ✅ Done |
+| **7** | Cookie harvesting + WebSocket session/message capture | ✅ Done |
+| **8** | Optional JS fallback instrumentation (fetch/XHR override) | ✅ Done |
+
+## Requirements
+
+- **Node.js** ≥ 20
+- A Chromium-based browser (Brave or Chrome) running with remote debugging enabled
+
+## Quick Start
+
+### 1. Enable remote debugging in your browser
+
+**Brave:**
+```bash
+open -a "Brave Browser" --args --remote-debugging-port=9222
+```
+
+**Chrome:**
+```bash
+open -a "Google Chrome" --args --remote-debugging-port=9222
+```
+
+Or launch the browser normally — Recall detects the `DevToolsActivePort` file written by Chromium in the user data directory automatically (no `--remote-debugging-port` flag needed if you use the default user data dir).
+
+### 2. Install and start
+
+```bash
+npm install
+npm start
+```
+
+Recall starts, opens (or creates) `./recall.db`, and prints:
+
+```
+[recall] health server listening on http://localhost:7331
+[recall] daemon started
+[recall] db: ./recall.db
+[recall] health: http://localhost:7331/health
+```
+
+### 3. Verify it's working
+
+```bash
+curl http://localhost:7331/health
+```
+
+## Configuration
+
+Edit `config/defaults.json` or use environment variables:
+
+| Field | Env var | Default | Description |
+|-------|---------|---------|-------------|
+| `storage.dbPath` | `RECALL_DB_PATH` | `./recall.db` | SQLite database file path |
+| `health.port` | `RECALL_HEALTH_PORT` | `7331` | Health server port |
+| `capture.maxBodySizeBytes` | — | `524288` (512 KB) | Max response body stored per request |
+| `capture.maxWsPayloadBytes` | — | `65536` (64 KB) | Max WebSocket frame payload stored |
+| `capture.axSnapshotDebounceMs` | — | `500` | Debounce delay for AX snapshots after interactions |
+| `capture.captureInteractions` | — | `true` | Record DOM interactions (click/fill/keypress) |
+| `capture.captureAx` | — | `true` | Capture accessibility tree snapshots |
+| `capture.captureNetwork` | — | `true` | Capture network requests/responses |
+| `capture.captureCookies` | — | `true` | Capture cookie snapshots |
+| `capture.captureWebSockets` | — | `true` | Capture WebSocket sessions and messages |
+| `capture.jsFallbackEnabled` | — | `false` | Enable JS-level fetch/XHR interception as fallback |
+| `capture.excludeDomains` | — | `[]` | Domain list to skip entirely |
+| `capture.excludeUrlPatterns` | — | `[]` | URL substring patterns to skip |
+| `browsers[].name` | — | `"brave"` | Internal browser identifier |
+| `browsers[].userDataDir` | — | see defaults | Path to browser profile directory |
+| `browsers[].enabled` | — | `true`/`false` | Whether to monitor this browser |
+
+### JS Fallback Mode
+
+When `capture.jsFallbackEnabled` is `true`, Recall injects an additional script into every new document that overrides `window.fetch` and `window.XMLHttpRequest`. Network events from these overrides are captured via `Runtime.consoleAPICalled` and stored as synthetic `network_request` rows (with `initiator_type = 'js-fallback'`).
+
+This is a fallback for environments where CDP network events are incomplete. Deduplication prevents double-counting when both CDP and the JS override fire for the same request.
+
+## Health Endpoint
+
+```
+GET http://localhost:7331/health
+GET http://localhost:7331/metrics
+```
+
+**Response fields:**
+
+| Field | Description |
+|-------|-------------|
+| `connected_browsers` | Number of browsers currently connected |
+| `attached_targets` | Number of active CDP target sessions |
+| `attach_failures` | Cumulative target attach failures |
+| `network_requests` | Total network requests captured |
+| `network_responses` | Total responses stored |
+| `body_success_rate` | Fraction of requests with body retrieved successfully |
+| `filtered_requests` | Requests filtered out (static assets, etc.) |
+| `js_fallback_requests` | Requests captured via JS fallback instrumentation |
+| `ws_sessions` | WebSocket sessions opened |
+| `ws_messages` | WebSocket frames captured |
+| `page_visits` | Page navigation events recorded |
+| `ax_snapshots` | Accessibility tree snapshots taken |
+| `ax_debounce_skips` | AX snapshots skipped due to debouncing |
+| `interactions` | DOM interactions recorded |
+| `correlations` | Interaction↔request correlations inferred |
+| `cookie_snapshots` | Cookie jar snapshots taken |
+| `db_write_queue_depth` | Current DB write queue depth |
+
+## Database Schema
+
+The SQLite database contains the following tables:
+
+| Table | Description |
+|-------|-------------|
+| `browser_sessions` | One row per browser process connection |
+| `target_sessions` | One row per CDP target (page, iframe, etc.) |
+| `page_visits` | Navigation events — each URL load within a target |
+| `network_requests` | HTTP requests with method, URL, headers, timing |
+| `network_responses` | HTTP responses with status, headers, body (up to limit) |
+| `interactions` | DOM events: click, fill, keypress with element context |
+| `ax_snapshots` | Accessibility tree text captures (taken on load + after clicks) |
+| `cookie_snapshots` | Full cookie jar snapshots (browser-level) |
+| `cookies` | Individual cookies per snapshot (name, value, domain, flags) |
+| `websocket_sessions` | WebSocket connection lifecycle |
+| `websocket_messages` | Individual WebSocket frames (sent/received) |
+| `correlations` | Inferred links: interaction → network_request |
+| `metrics` | Time-series operational counters |
+
+### Example queries
+
+```sql
+-- All pages visited in the last hour
+SELECT url, title, started_at FROM page_visits
+WHERE started_at > datetime('now', '-1 hour')
+ORDER BY started_at DESC;
+
+-- Network requests made during a specific page visit
+SELECT url, method, status, duration_ms
+FROM network_requests nr
+JOIN network_responses resp ON resp.network_request_id = nr.id
+WHERE nr.page_visit_id = 42
+ORDER BY nr.started_at;
+
+-- All form fills (excludes password fields — those are redacted)
+SELECT element_name, field_type, field_value, timestamp
+FROM interactions
+WHERE type = 'fill'
+ORDER BY timestamp DESC;
+
+-- Button clicks and what network requests followed within 2 seconds
+SELECT i.element_name, i.timestamp, nr.url, nr.method
+FROM interactions i
+JOIN correlations c ON c.interaction_id = i.id
+JOIN network_requests nr ON nr.id = c.network_request_id
+WHERE i.type = 'click'
+ORDER BY i.timestamp DESC;
+```
+
+## Running Tests
+
+```bash
+# Unit + integration tests (189 tests, ~2s)
+npm test
+
+# Soak test only (10 seconds)
+npm run test:soak
+
+# All tests including soak (189 + 1 soak, ~13s)
+npm run test:all
+```
+
+Tests use Node's built-in `node:test` runner — no additional test framework required.
+
+## Directory Structure
+
+```
+recall/
+├── daemon/
+│   ├── index.js               # Main entry point — wires all modules together
+│   ├── browser-watcher.js     # Watches for browser DevToolsActivePort files
+│   ├── target-session-manager.js  # CDP session lifecycle
+│   ├── network-inspector.js   # Network request/response capture
+│   ├── navigation-tracker.js  # Page visit tracking
+│   ├── ax-snapshotter.js      # Accessibility tree snapshots
+│   ├── interaction-logger.js  # DOM interaction capture
+│   ├── correlation-engine.js  # Interaction↔request correlation
+│   ├── cookie-harvester.js    # Cookie snapshot collection
+│   ├── tab-recorder.js        # Tab open/close tracking
+│   └── injected-script.js     # In-page script (interactions + JS fallback)
+├── storage/
+│   ├── db.js                  # SQLite connection, schema, write queue
+│   └── writers/               # Per-table CRUD helpers
+│       ├── browser-sessions.js
+│       ├── target-sessions.js
+│       ├── page-visits.js
+│       ├── network-requests.js
+│       ├── network-responses.js
+│       ├── interactions.js
+│       ├── ax-snapshots.js
+│       ├── cookies.js
+│       ├── websockets.js
+│       └── correlations.js
+├── health/
+│   └── server.js              # HTTP health + metrics endpoint
+├── config/
+│   └── defaults.json          # Default configuration
+└── test/
+    ├── phase0-scaffold.test.js
+    ├── phase1-connection.test.js
+    ├── phase2-targets.test.js
+    ├── phase3-network.test.js
+    ├── phase4-navigation.test.js
+    ├── phase5-ax-interactions.test.js
+    ├── phase6-correlation.test.js
+    ├── phase7-cookies-websockets.test.js
+    ├── phase8-fallback.test.js
+    └── soak.test.js
+```
+
+## Known Limitations
+
+- **Single machine only** — Recall runs on the same machine as the browser. Remote CDP is not supported.
+- **Chromium only** — Firefox DevTools Protocol (FDTP) is not supported. Only Chromium-based browsers (Chrome, Brave, Edge, Arc) work.
+- **No private/incognito windows** — CDP does not expose incognito targets; those sessions are not captured.
+- **Static assets filtered** — `.js`, `.css`, image, font, and sourcemap requests are filtered out by default to reduce noise. Adjust `EXCLUDED_EXTENSIONS` in `network-inspector.js` if you need them.
+- **Response body capture is best-effort** — Bodies are retrieved via `Network.getResponseBody` after load completes. Streamed or early-terminated responses may fail silently; `body_success_rate` in health metrics tracks this.
+- **AX tree size** — Very complex pages may produce large AX snapshots. The stored tree is capped at 50,000 characters and 20 levels deep.
+- **Cookie values stored plaintext** — Cookie values (excluding `HttpOnly` flags) are stored as-is in SQLite. Secure the database file appropriately.
+- **JS fallback deduplication is approximate** — The 5-second dedup window may miss true duplicates on very slow connections, or may incorrectly suppress distinct rapid-fire requests to the same URL.
+- **Single browser per name** — If two Chrome windows use the same `userDataDir`, only one will be tracked.
+
+## License
+
+MIT

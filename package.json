@@ -1,0 +1,21 @@
+{
+  "name": "recall",
+  "version": "0.1.0",
+  "description": "Local browser activity recorder daemon",
+  "type": "module",
+  "main": "daemon/index.js",
+  "scripts": {
+    "start": "node daemon/index.js",
+    "test": "node --test test/phase0-scaffold.test.js test/phase1-connection.test.js test/phase2-targets.test.js test/phase3-network.test.js test/phase4-navigation.test.js test/phase5-ax-interactions.test.js test/phase6-correlation.test.js test/phase7-cookies-websockets.test.js test/phase8-fallback.test.js",
+    "test:soak": "node --test --test-timeout=20000 test/soak.test.js",
+    "test:all": "node --test --test-timeout=20000 test/phase0-scaffold.test.js test/phase1-connection.test.js test/phase2-targets.test.js test/phase3-network.test.js test/phase4-navigation.test.js test/phase5-ax-interactions.test.js test/phase6-correlation.test.js test/phase7-cookies-websockets.test.js test/phase8-fallback.test.js test/soak.test.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^9.4.3",
+    "chokidar": "^3.6.0",
+    "ws": "^8.16.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
