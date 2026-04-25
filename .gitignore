@@ -1,0 +1,21 @@
+# Local SQLite data (browser history, cookies, network — never commit)
+recall.db
+recall.db-wal
+recall.db-shm
+*.db
+*.db-wal
+*.db-shm
+
+# Dependencies
+node_modules/
+
+# Local overrides / secrets
+.env
+.env.*
+!.env.example
+
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/

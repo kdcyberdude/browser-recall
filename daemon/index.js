@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
 
@@ -7,19 +8,62 @@ const defaultConfig = require('../config/defaults.json');
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
+/**
+ * Merge optional JSON file from RECALL_CONFIG_PATH (integration tests, alternate installs).
+ * @returns {object}
+ */
+function loadBaseConfig() {
+  const path = process.env.RECALL_CONFIG_PATH;
+  if (!path || !existsSync(path)) {
+    return { ...defaultConfig };
+  }
+  const file = JSON.parse(readFileSync(path, 'utf8'));
+  const obs = defaultConfig.observability ?? {};
+  return {
+    ...defaultConfig,
+    browsers: file.browsers ?? defaultConfig.browsers,
+    storage: { ...defaultConfig.storage, ...file.storage },
+    health: { ...defaultConfig.health, ...file.health },
+    capture: { ...defaultConfig.capture, ...file.capture },
+    knowledge: { ...defaultConfig.knowledge, ...file.knowledge },
+    mcp: { ...defaultConfig.mcp, ...file.mcp },
+    observability: { ...obs, ...file.observability },
+  };
+}
+
+const baseConfig = loadBaseConfig();
+const { resolveBisectCaptureMode, isFullCapture } = await import('./bisect-capture.js');
+const bisectCapture = resolveBisectCaptureMode(baseConfig);
+
+const { setMaxLogBufferSize } = await import('./logger.js');
+if (baseConfig.observability?.maxLogBufferSize != null) {
+  setMaxLogBufferSize(baseConfig.observability.maxLogBufferSize);
+}
+
 const config = {
-  ...defaultConfig,
+  ...baseConfig,
+  capture: { ...baseConfig.capture, bisectCapture },
   storage: {
-    ...defaultConfig.storage,
-    dbPath: process.env.RECALL_DB_PATH ?? defaultConfig.storage.dbPath,
+    ...baseConfig.storage,
+    dbPath: process.env.RECALL_DB_PATH ?? baseConfig.storage.dbPath,
   },
   health: {
-    ...defaultConfig.health,
+    ...baseConfig.health,
     port: process.env.RECALL_HEALTH_PORT
       ? parseInt(process.env.RECALL_HEALTH_PORT, 10)
-      : defaultConfig.health.port,
+      : baseConfig.health.port,
   },
 };
+
+if (!isFullCapture(bisectCapture)) {
+  const extra =
+    bisectCapture === 'domains-only'
+      ? ' (Page/Network/Runtime.enable on targets; no capture modules)'
+      : ' (no CDP domain enables; no capture modules)';
+  console.log(
+    `[recall] bisectCapture=${bisectCapture}${extra} — set RECALL_BISECT_CAPTURE=full for normal operation`
+  );
+}
 
 // --- Storage ---
 const { getDb, getDbWriteQueueDepth } = await import('../storage/db.js');
@@ -40,30 +84,34 @@ const { BrowserWatcher } = await import('./browser-watcher.js');
 // Instantiate BrowserWatcher early so health server can read connectedCount
 const browserWatcher = new BrowserWatcher(config);
 
-const { server, close: closeHealthServer } = startHealthServer(
-  config.health,
-  () => ({
-    connected_browsers: browserWatcher.connectedCount,
-    attached_targets: targetSessionManager.attachedTargetCount,
-    attach_failures: targetSessionManager.attachFailureCount,
-    network_requests: networkInspector.requestCount,
-    network_responses: networkInspector.responseCount,
-    body_success_rate: networkInspector.requestCount > 0
-      ? (networkInspector.bodySuccessCount / networkInspector.requestCount).toFixed(3)
-      : null,
-    filtered_requests: networkInspector.filteredCount,
-    js_fallback_requests: networkInspector.jsFallbackRequestCount,
-    ws_sessions: networkInspector.wsSessionCount,
-    ws_messages: networkInspector.wsMessageCount,
-    page_visits: navigationTracker.pageVisitCount,
-    ax_snapshots: axSnapshotter.snapshotCount,
-    ax_debounce_skips: axSnapshotter.debounceSkipCount,
-    interactions: interactionLogger.interactionCount,
-    correlations: correlationEngine.correlationCount,
-    cookie_snapshots: cookieHarvester.snapshotCount,
-    db_write_queue_depth: getDbWriteQueueDepth(),
-  })
-);
+const { server, close: closeHealthServer } = startHealthServer(config.health, () => db, () => {
+  try {
+    return {
+      connected_browsers: browserWatcher.connectedCount,
+      attached_targets: targetSessionManager.attachedTargetCount,
+      attach_failures: targetSessionManager.attachFailureCount,
+      network_requests: networkInspector.requestCount,
+      network_responses: networkInspector.responseCount,
+      body_success_rate: networkInspector.requestCount > 0
+        ? (networkInspector.bodySuccessCount / networkInspector.requestCount).toFixed(3)
+        : null,
+      filtered_requests: networkInspector.filteredCount,
+      network_identical_deduped: networkInspector.identicalNetworkDedupeSkipped,
+      js_fallback_requests: networkInspector.jsFallbackRequestCount,
+      ws_sessions: networkInspector.wsSessionCount,
+      ws_messages: networkInspector.wsMessageCount,
+      page_visits: navigationTracker.pageVisitCount,
+      ax_snapshots: axSnapshotter.snapshotCount,
+      ax_debounce_skips: axSnapshotter.debounceSkipCount,
+      interactions: interactionLogger.interactionCount,
+      correlations: correlationEngine.correlationCount,
+      cookie_snapshots: cookieHarvester.snapshotCount,
+      db_write_queue_depth: getDbWriteQueueDepth(),
+    };
+  } catch (err) {
+    return { metrics_callback_error: String(err?.message ?? err) };
+  }
+});
 server.once('listening', () => {
   const addr = server.address();
   console.log(`[recall] health server listening on http://localhost:${addr.port}`);
@@ -73,7 +121,7 @@ server.once('listening', () => {
 const { TargetSessionManager } = await import('./target-session-manager.js');
 const { TabRecorder } = await import('./tab-recorder.js');
 const { NetworkInspector } = await import('./network-inspector.js');
-const { AxSnapshotter } = await import('./ax-snapshotter.js');
+const { AXSnapshotter: AxSnapshotter } = await import('./ax-snapshotter.js');
 const { InteractionLogger } = await import('./interaction-logger.js');
 const { CookieHarvester } = await import('./cookie-harvester.js');
 const { CorrelationEngine } = await import('./correlation-engine.js');
@@ -88,6 +136,12 @@ const cookieHarvester = new CookieHarvester(config, db);
 const correlationEngine = new CorrelationEngine(config, db);
 const navigationTracker = new NavigationTracker(config, db);
 
+const { KnowledgeExtractor } = await import('../knowledge/extractor.js');
+const knowledgeExtractor = new KnowledgeExtractor(config, db);
+if (isFullCapture(bisectCapture)) {
+  knowledgeExtractor.start();
+}
+
 // Wire NavigationTracker into NetworkInspector for page_visit_id linking
 networkInspector.setNavigationTracker(navigationTracker);
 
@@ -98,6 +152,19 @@ interactionLogger.setCorrelationEngine(correlationEngine);
 
 // Phase 7: wire CookieHarvester into NetworkInspector for Set-Cookie detection
 networkInspector.setCookieHarvester(cookieHarvester);
+
+// Knowledge layer: distill network responses + correlations into structured knowledge
+if (isFullCapture(bisectCapture)) {
+  networkInspector.on('response-captured', (evt) => {
+    knowledgeExtractor.onNetworkResponse({
+      networkRequestId:  evt.networkRequestId,
+      networkResponseId: evt.networkResponseId,
+    });
+  });
+  correlationEngine.on('correlation', (evt) => {
+    knowledgeExtractor.onCorrelation(evt);
+  });
+}
 
 // --- Wire up BrowserWatcher events ---
 
@@ -118,12 +185,14 @@ browserWatcher.on('browser-connected', ({ browserName, wsUrl, userDataDir, ws })
 
     // Phase 7: attach cookie harvester once TSM has the CDP client ready
     // TSM.attachToBrowser is async; by the time browser-connected fires the CdpClient is created
-    setImmediate(() => {
-      const cdpClient = targetSessionManager.getBrowserCdpClient(browserName);
-      if (cdpClient) {
-        cookieHarvester.attachToBrowser({ browserName, browserSessionId: sessionId, cdpClient });
-      }
-    });
+    if (isFullCapture(bisectCapture)) {
+      setImmediate(() => {
+        const cdpClient = targetSessionManager.getBrowserCdpClient(browserName);
+        if (cdpClient) {
+          cookieHarvester.attachToBrowser({ browserName, browserSessionId: sessionId, cdpClient });
+        }
+      });
+    }
   } catch (err) {
     console.error(`[recall] failed to record browser session:`, err);
   }
@@ -136,7 +205,9 @@ browserWatcher.on('browser-disconnected', ({ browserName, reason }) => {
   targetSessionManager.detachFromBrowser(browserName);
 
   // Phase 7: detach cookie harvester
-  cookieHarvester.detachFromBrowser(browserName);
+  if (isFullCapture(bisectCapture)) {
+    cookieHarvester.detachFromBrowser(browserName);
+  }
 
   const entry = activeSessions.get(browserName);
   if (entry) {
@@ -155,7 +226,10 @@ browserWatcher.on('browser-error', ({ browserName, error }) => {
 });
 
 // Phase 3+5: wire NetworkInspector, NavigationTracker, AXSnapshotter, InteractionLogger
-targetSessionManager.on('target-attached', ({ sessionId, browserName, browserSessionId, dbRowId, cdpSend }) => {
+targetSessionManager.on('target-attached', ({ sessionId, targetType, browserName, browserSessionId, dbRowId, cdpSend }) => {
+  if (!isFullCapture(bisectCapture)) return;
+
+  // Network capture works on all target types (page, iframe, service_worker).
   networkInspector.attachToSession({
     sessionId,
     browserSessionId,
@@ -163,31 +237,38 @@ targetSessionManager.on('target-attached', ({ sessionId, browserName, browserSes
     cdpSend,
     browserName,
   });
+
   navigationTracker.attachToSession({
     sessionId,
     browserSessionId,
     targetSessionDbId: dbRowId,
     cdpSend,
   });
-  // Phase 5
-  axSnapshotter.attachToSession({
-    sessionId,
-    browserSessionId,
-    targetSessionDbId: dbRowId,
-    cdpSend,
-    navigationTracker,
-  });
-  interactionLogger.attachToSession({
-    sessionId,
-    browserSessionId,
-    targetSessionDbId: dbRowId,
-    cdpSend,
-    navigationTracker,
-    axSnapshotter,
-  });
+
+  // Page domain (AX snapshots, interaction injection) is only available on
+  // page and iframe targets — not on service_worker or worker targets.
+  const isPageLike = targetType === 'page' || targetType === 'iframe';
+  if (isPageLike) {
+    axSnapshotter.attachToSession({
+      sessionId,
+      browserSessionId,
+      targetSessionDbId: dbRowId,
+      cdpSend,
+      navigationTracker,
+    });
+    interactionLogger.attachToSession({
+      sessionId,
+      browserSessionId,
+      targetSessionDbId: dbRowId,
+      cdpSend,
+      navigationTracker,
+      axSnapshotter,
+    });
+  }
 });
 
 targetSessionManager.on('target-detached', ({ sessionId }) => {
+  if (!isFullCapture(bisectCapture)) return;
   networkInspector.detachFromSession(sessionId);
   navigationTracker.detachFromSession(sessionId);
   // Phase 5
@@ -196,6 +277,7 @@ targetSessionManager.on('target-detached', ({ sessionId }) => {
 });
 
 targetSessionManager.on('session-event', (evt) => {
+  if (!isFullCapture(bisectCapture)) return;
   networkInspector.handleSessionEvent(evt);
   navigationTracker.handleSessionEvent(evt.sessionId, evt.method, evt.params);
   // Phase 5
@@ -226,6 +308,9 @@ async function shutdown(signal) {
     interactionLogger.stop();
     correlationEngine.stop();
     cookieHarvester.stop();
+    if (isFullCapture(bisectCapture)) {
+      knowledgeExtractor.stop();
+    }
     // Close DB last
     db.close();
     console.log('[recall] clean shutdown complete');

@@ -71,7 +71,13 @@ describe('Phase 8 — JS Fallback Instrumentation', () => {
 
   it('Flag injection — two addScriptToEvaluateOnNewDocument calls when jsFallbackEnabled=true', async () => {
     const { db, browserSessionId, targetSessionDbId } = makeDb();
-    const config = { capture: { captureInteractions: true, jsFallbackEnabled: true } };
+    const config = {
+      capture: {
+        captureInteractions: true,
+        jsFallbackEnabled: true,
+        stripDynamicDebuggerPrelude: false,
+      },
+    };
     const logger = new InteractionLogger(config, db);
 
     const cdpSend = makeCdpSend();
@@ -153,7 +159,13 @@ describe('Phase 8 — JS Fallback Instrumentation', () => {
 
   it('Flag disabled — only one addScriptToEvaluateOnNewDocument call when jsFallbackEnabled=false', async () => {
     const { db, browserSessionId, targetSessionDbId } = makeDb();
-    const config = { capture: { captureInteractions: true, jsFallbackEnabled: false } };
+    const config = {
+      capture: {
+        captureInteractions: true,
+        jsFallbackEnabled: false,
+        stripDynamicDebuggerPrelude: false,
+      },
+    };
     const logger = new InteractionLogger(config, db);
 
     const cdpSend = makeCdpSend();
@@ -175,6 +187,119 @@ describe('Phase 8 — JS Fallback Instrumentation', () => {
       addScriptCalls[0].params.source.includes('recallInjected'),
       'The single call should be the main injected script'
     );
+  });
+
+  it('strip prelude — when stripDynamicDebuggerPrelude true, prelude runs before main script', async () => {
+    const { db, browserSessionId, targetSessionDbId } = makeDb();
+    const config = {
+      capture: {
+        captureInteractions: true,
+        jsFallbackEnabled: false,
+        stripDynamicDebuggerPrelude: true,
+      },
+    };
+    const logger = new InteractionLogger(config, db);
+    const cdpSend = makeCdpSend();
+    logger.attachToSession({
+      sessionId: 'sess-prelude-order',
+      browserSessionId,
+      targetSessionDbId,
+      cdpSend,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const addScriptCalls = cdpSend.calls.filter(
+      (c) => c.method === 'Page.addScriptToEvaluateOnNewDocument'
+    );
+    assert.equal(addScriptCalls.length, 2, 'prelude + main injected script');
+    assert.ok(
+      addScriptCalls[0].params.source.includes('originalEval'),
+      'first injection should be strip-dynamic-debugger prelude'
+    );
+    assert.ok(
+      addScriptCalls[1].params.source.includes('recallInjected'),
+      'second injection should be main recall script'
+    );
+  });
+
+  // ── Test 4b: about:blank / empty URL — defer immediate injection (runImmediately false) ─
+
+  it('about:blank attach — addScript uses runImmediately false', async () => {
+    const { db, browserSessionId, targetSessionDbId } = makeDb();
+    const config = {
+      capture: {
+        captureInteractions: true,
+        jsFallbackEnabled: false,
+        stripDynamicDebuggerPrelude: false,
+      },
+    };
+    const logger = new InteractionLogger(config, db);
+    const cdpSend = makeCdpSend();
+    logger.attachToSession({
+      sessionId: 'sess-blank-1',
+      browserSessionId,
+      targetSessionDbId,
+      cdpSend,
+      urlAtAttach: 'about:blank',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const addScriptCalls = cdpSend.calls.filter(
+      (c) => c.method === 'Page.addScriptToEvaluateOnNewDocument'
+    );
+    assert.equal(addScriptCalls.length, 1);
+    assert.equal(addScriptCalls[0].params.runImmediately, false);
+  });
+
+  it('empty urlAtAttach — addScript uses runImmediately false', async () => {
+    const { db, browserSessionId, targetSessionDbId } = makeDb();
+    const config = {
+      capture: {
+        captureInteractions: true,
+        jsFallbackEnabled: false,
+        stripDynamicDebuggerPrelude: false,
+      },
+    };
+    const logger = new InteractionLogger(config, db);
+    const cdpSend = makeCdpSend();
+    logger.attachToSession({
+      sessionId: 'sess-blank-2',
+      browserSessionId,
+      targetSessionDbId,
+      cdpSend,
+      urlAtAttach: '   ',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const addScriptCalls = cdpSend.calls.filter(
+      (c) => c.method === 'Page.addScriptToEvaluateOnNewDocument'
+    );
+    assert.equal(addScriptCalls.length, 1);
+    assert.equal(addScriptCalls[0].params.runImmediately, false);
+  });
+
+  it('about:blank + jsFallback — both addScript calls use runImmediately false', async () => {
+    const { db, browserSessionId, targetSessionDbId } = makeDb();
+    const config = {
+      capture: {
+        captureInteractions: true,
+        jsFallbackEnabled: true,
+        stripDynamicDebuggerPrelude: false,
+      },
+    };
+    const logger = new InteractionLogger(config, db);
+    const cdpSend = makeCdpSend();
+    logger.attachToSession({
+      sessionId: 'sess-blank-flag',
+      browserSessionId,
+      targetSessionDbId,
+      cdpSend,
+      urlAtAttach: 'about:blank',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const addScriptCalls = cdpSend.calls.filter(
+      (c) => c.method === 'Page.addScriptToEvaluateOnNewDocument'
+    );
+    assert.equal(addScriptCalls.length, 2);
+    assert.equal(addScriptCalls[0].params.runImmediately, false);
+    assert.equal(addScriptCalls[1].params.runImmediately, false);
   });
 
   // ── Test 5: __RECALL_NETWORK__ message creates synthetic network_request ───

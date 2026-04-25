@@ -4,6 +4,10 @@ import {
   updatePageVisitEnd,
   updatePageVisitTitle,
 } from '../storage/writers/page-visits.js';
+import { log } from './logger.js';
+import { metrics, M } from './metrics.js';
+
+const _log = log.child('navigation-tracker');
 
 /**
  * Extract the hostname from a URL string.
@@ -115,6 +119,7 @@ export class NavigationTracker extends EventEmitter {
       const endedAt = new Date().toISOString();
       try {
         updatePageVisitEnd(this.db, state.currentPageVisitId, endedAt);
+        metrics.increment(M.PAGE_VISIT_ENDED);
         this.emit('page-visit-ended', {
           sessionId,
           pageVisitId: state.currentPageVisitId,
@@ -207,6 +212,7 @@ export class NavigationTracker extends EventEmitter {
     if (state.currentPageVisitId != null) {
       try {
         updatePageVisitEnd(this.db, state.currentPageVisitId, now);
+        metrics.increment(M.PAGE_VISIT_ENDED);
         this.emit('page-visit-ended', {
           sessionId,
           pageVisitId: state.currentPageVisitId,
@@ -258,6 +264,14 @@ export class NavigationTracker extends EventEmitter {
       state.currentUrl = cleanUrl;
       this._pageVisitCount++;
 
+      // Navigation type metrics
+      const navType = mapNavigationType(type);
+      if (navType === 'full') metrics.increment(M.NAV_FULL);
+      else if (navType === 'reload') metrics.increment(M.NAV_RELOAD);
+      else if (navType === 'back_forward') metrics.increment(M.NAV_BACK_FORWARD);
+      metrics.increment(M.PAGE_VISIT_STARTED);
+      _log.info('page-visit-started', { sessionId, pageVisitId, url: cleanUrl, navigationType: navType });
+
       this.emit('page-visit-started', { sessionId, pageVisitId, url: cleanUrl });
     } catch (err) {
       console.error('[nav-tracker] error inserting page visit:', err.message);
@@ -282,6 +296,7 @@ export class NavigationTracker extends EventEmitter {
     if (state.currentPageVisitId != null) {
       try {
         updatePageVisitEnd(this.db, state.currentPageVisitId, now);
+        metrics.increment(M.PAGE_VISIT_ENDED);
         this.emit('page-visit-ended', {
           sessionId,
           pageVisitId: state.currentPageVisitId,
@@ -314,6 +329,10 @@ export class NavigationTracker extends EventEmitter {
       state.currentUrl = url;
       this._pageVisitCount++;
 
+      metrics.increment(M.NAV_SPA);
+      metrics.increment(M.PAGE_VISIT_STARTED);
+      _log.info('page-visit-started', { sessionId, pageVisitId, url, navigationType: 'spa' });
+
       this.emit('page-visit-started', { sessionId, pageVisitId, url });
     } catch (err) {
       console.error('[nav-tracker] error inserting SPA page visit:', err.message);
@@ -327,6 +346,12 @@ export class NavigationTracker extends EventEmitter {
    */
   _onLoadEventFired(sessionId, state, _params) {
     if (state.currentPageVisitId == null) return;
+
+    // Bisection: RECALL_DISABLE_RUNTIME_EVALUATE=1 keeps everything else in
+    // NavigationTracker running (page_visit rows etc.) but skips the one
+    // Runtime.evaluate call we make per load. Runtime.evaluate runs JS inside
+    // the page's VM, so it's a plausible culprit for VM-pause interactions.
+    if (process.env.RECALL_DISABLE_RUNTIME_EVALUATE === '1') return;
 
     const pageVisitId = state.currentPageVisitId;
 

@@ -23,7 +23,7 @@ All data lands in a local SQLite database you own entirely. No cloud, no telemet
         │  ws://127.0.0.1:<port>
         ▼
   ┌─────────────────────────────────────────────────────────────┐
-  │  BrowserWatcher  ─── discovers browsers via DevToolsActivePort
+  │  BrowserWatcher  ─── DevToolsActivePort, direct wsUrl, or /json/version port discovery
   │       │  browser-connected / browser-disconnected events
   │       ▼
   │  TargetSessionManager  ─── attaches to page/iframe targets
@@ -47,23 +47,46 @@ All data lands in a local SQLite database you own entirely. No cloud, no telemet
   │       ▼
   │  SQLite DB (recall.db)
   │       │
+  │  KnowledgeExtractor  ─── api_endpoints, ax_diffs, domain_knowledge
+  │       │
   │  Health Server :7331
   └─────────────────────────────────────────────────────────────┘
 ```
 
+### Knowledge layer & MCP
+
+On top of raw evidence tables, **KnowledgeExtractor** continuously builds:
+
+- `**api_endpoints`** — normalized URL patterns (`/users/:id`), inferred JSON Schemas, auth hints, and a few example request/response pairs per endpoint.
+- `**ax_diffs**` — unified-diff style changes between accessibility snapshots (linked from correlations).
+- `**domain_knowledge**` — per-domain Markdown summaries (APIs, workflows, auth).
+
+Configure under `knowledge` in `[config/defaults.json](config/defaults.json)`.
+
+**MCP server** (Model Context Protocol) exposes tools for LLMs: `get_current_context`, `get_api_schema`, `get_domain_knowledge`, `search_history`, `replay_api_call`, etc.
+
+```bash
+npm run mcp
+# Uses RECALL_DB_PATH (default ./recall.db) and optional RECALL_CONFIG_PATH
+```
+
+Wire the MCP client (Claude Desktop, Cursor, etc.) to `node mcp/index.js` with stdio transport.
+
 ## Features
 
-| Phase | Feature | Status |
-|-------|---------|--------|
-| **0** | Project scaffold — DB schema, health server, storage writers | ✅ Done |
-| **1** | Browser discovery and CDP connection (`BrowserWatcher`) | ✅ Done |
-| **2** | Target session lifecycle — attach/detach, CDP client | ✅ Done |
-| **3** | Network request/response capture with body retrieval | ✅ Done |
-| **4** | Page navigation recording (`page_visits` table) | ✅ Done |
+
+| Phase | Feature                                                             | Status |
+| ----- | ------------------------------------------------------------------- | ------ |
+| **0** | Project scaffold — DB schema, health server, storage writers        | ✅ Done |
+| **1** | Browser discovery and CDP connection (`BrowserWatcher`)             | ✅ Done |
+| **2** | Target session lifecycle — attach/detach, CDP client                | ✅ Done |
+| **3** | Network request/response capture with body retrieval                | ✅ Done |
+| **4** | Page navigation recording (`page_visits` table)                     | ✅ Done |
 | **5** | Accessibility snapshots + interaction logging (click/fill/keypress) | ✅ Done |
-| **6** | Correlation engine — links interactions to network requests | ✅ Done |
-| **7** | Cookie harvesting + WebSocket session/message capture | ✅ Done |
-| **8** | Optional JS fallback instrumentation (fetch/XHR override) | ✅ Done |
+| **6** | Correlation engine — links interactions to network requests         | ✅ Done |
+| **7** | Cookie harvesting + WebSocket session/message capture               | ✅ Done |
+| **8** | Optional JS fallback instrumentation (fetch/XHR override)           | ✅ Done |
+
 
 ## Requirements
 
@@ -75,11 +98,13 @@ All data lands in a local SQLite database you own entirely. No cloud, no telemet
 ### 1. Enable remote debugging in your browser
 
 **Brave:**
+
 ```bash
 open -a "Brave Browser" --args --remote-debugging-port=9222
 ```
 
 **Chrome:**
+
 ```bash
 open -a "Google Chrome" --args --remote-debugging-port=9222
 ```
@@ -112,24 +137,32 @@ curl http://localhost:7331/health
 
 Edit `config/defaults.json` or use environment variables:
 
-| Field | Env var | Default | Description |
-|-------|---------|---------|-------------|
-| `storage.dbPath` | `RECALL_DB_PATH` | `./recall.db` | SQLite database file path |
-| `health.port` | `RECALL_HEALTH_PORT` | `7331` | Health server port |
-| `capture.maxBodySizeBytes` | — | `524288` (512 KB) | Max response body stored per request |
-| `capture.maxWsPayloadBytes` | — | `65536` (64 KB) | Max WebSocket frame payload stored |
-| `capture.axSnapshotDebounceMs` | — | `500` | Debounce delay for AX snapshots after interactions |
-| `capture.captureInteractions` | — | `true` | Record DOM interactions (click/fill/keypress) |
-| `capture.captureAx` | — | `true` | Capture accessibility tree snapshots |
-| `capture.captureNetwork` | — | `true` | Capture network requests/responses |
-| `capture.captureCookies` | — | `true` | Capture cookie snapshots |
-| `capture.captureWebSockets` | — | `true` | Capture WebSocket sessions and messages |
-| `capture.jsFallbackEnabled` | — | `false` | Enable JS-level fetch/XHR interception as fallback |
-| `capture.excludeDomains` | — | `[]` | Domain list to skip entirely |
-| `capture.excludeUrlPatterns` | — | `[]` | URL substring patterns to skip |
-| `browsers[].name` | — | `"brave"` | Internal browser identifier |
-| `browsers[].userDataDir` | — | see defaults | Path to browser profile directory |
-| `browsers[].enabled` | — | `true`/`false` | Whether to monitor this browser |
+
+| Field                              | Env var              | Default           | Description                                                                                                                                                                                |
+| ---------------------------------- | -------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `storage.dbPath`                   | `RECALL_DB_PATH`     | `./recall.db`     | SQLite database file path                                                                                                                                                                  |
+| `health.port`                      | `RECALL_HEALTH_PORT` | `7331`            | Health server port                                                                                                                                                                         |
+| *(entire config file)*             | `RECALL_CONFIG_PATH` | —                 | Path to a JSON file merged over `defaults.json` (used by integration tests and alternate deployments)                                                                                      |
+| `capture.maxBodySizeBytes`         | —                    | `524288` (512 KB) | Max response body stored per request                                                                                                                                                       |
+| `capture.dedupeIdenticalNetworkMs` | —                    | `5000`            | Within this many milliseconds, a second capture with the same target session, URL, method, status, headers, request body, and response body is not written (set to `0` to store every row) |
+| `capture.maxWsPayloadBytes`        | —                    | `65536` (64 KB)   | Max WebSocket frame payload stored                                                                                                                                                         |
+| `capture.axSnapshotDebounceMs`     | —                    | `500`             | Debounce delay for AX snapshots after interactions                                                                                                                                         |
+| `capture.captureInteractions`      | —                    | `true`            | Record DOM interactions (click/fill/keypress)                                                                                                                                              |
+| `capture.captureAx`                | —                    | `true`            | Capture accessibility tree snapshots                                                                                                                                                       |
+| `capture.captureNetwork`           | —                    | `true`            | Capture network requests/responses                                                                                                                                                         |
+| `capture.captureCookies`           | —                    | `true`            | Capture cookie snapshots                                                                                                                                                                   |
+| `capture.captureWebSockets`        | —                    | `true`            | Capture WebSocket sessions and messages                                                                                                                                                    |
+| `capture.jsFallbackEnabled`        | —                    | `false`           | Enable JS-level fetch/XHR interception as fallback                                                                                                                                         |
+| `capture.excludeDomains`           | —                    | `[]`              | Domain list to skip entirely                                                                                                                                                               |
+| `capture.excludeUrlPatterns`       | —                    | `[]`              | URL substring patterns to skip                                                                                                                                                             |
+| `browsers[].name`                  | —                    | `"brave"`         | Internal browser identifier                                                                                                                                                                |
+| `browsers[].userDataDir`           | —                    | see defaults      | Path to browser profile directory (watches `DevToolsActivePort` inside it)                                                                                                                 |
+| `browsers[].wsUrl`                 | —                    | —                 | Optional: connect directly to this browser-level CDP WebSocket (no profile file; good for headless)                                                                                        |
+| `browsers[].port`                  | —                    | —                 | Optional: if set without `userDataDir`, discover WS URL via `http://127.0.0.1:{port}/json/version`                                                                                         |
+| `browsers[].enabled`               | —                    | `true`/`false`    | Whether to monitor this browser                                                                                                                                                            |
+| `observability.logLevel`           | —                    | `info`            | `debug`                                                                                                                                                                                    |
+| `observability.maxLogBufferSize`   | —                    | `500`             | Ring buffer size for in-memory logs served at `/logs`                                                                                                                                      |
+
 
 ### JS Fallback Mode
 
@@ -137,54 +170,60 @@ When `capture.jsFallbackEnabled` is `true`, Recall injects an additional script 
 
 This is a fallback for environments where CDP network events are incomplete. Deduplication prevents double-counting when both CDP and the JS override fire for the same request.
 
-## Health Endpoint
+## Health and observability
 
 ```
-GET http://localhost:7331/health
-GET http://localhost:7331/metrics
+GET http://localhost:7331/health   # JSON: uptime, memory, flat metrics snapshot
+GET http://localhost:7331/metrics    # Prometheus text: legacy `recall_*` + registry `recall_reg_*`
+GET http://localhost:7331/status   # JSON: aggregated health (healthy / degraded / error) and nested breakdown
+GET http://localhost:7331/logs       # JSON: recent structured logs (?level=warn&module=prefix&limit=100)
 ```
 
 **Response fields:**
 
-| Field | Description |
-|-------|-------------|
-| `connected_browsers` | Number of browsers currently connected |
-| `attached_targets` | Number of active CDP target sessions |
-| `attach_failures` | Cumulative target attach failures |
-| `network_requests` | Total network requests captured |
-| `network_responses` | Total responses stored |
-| `body_success_rate` | Fraction of requests with body retrieved successfully |
-| `filtered_requests` | Requests filtered out (static assets, etc.) |
-| `js_fallback_requests` | Requests captured via JS fallback instrumentation |
-| `ws_sessions` | WebSocket sessions opened |
-| `ws_messages` | WebSocket frames captured |
-| `page_visits` | Page navigation events recorded |
-| `ax_snapshots` | Accessibility tree snapshots taken |
-| `ax_debounce_skips` | AX snapshots skipped due to debouncing |
-| `interactions` | DOM interactions recorded |
-| `correlations` | Interaction↔request correlations inferred |
-| `cookie_snapshots` | Cookie jar snapshots taken |
-| `db_write_queue_depth` | Current DB write queue depth |
+
+| Field                  | Description                                           |
+| ---------------------- | ----------------------------------------------------- |
+| `connected_browsers`   | Number of browsers currently connected                |
+| `attached_targets`     | Number of active CDP target sessions                  |
+| `attach_failures`      | Cumulative target attach failures                     |
+| `network_requests`     | Total network requests captured                       |
+| `network_responses`    | Total responses stored                                |
+| `body_success_rate`    | Fraction of requests with body retrieved successfully |
+| `filtered_requests`    | Requests filtered out (static assets, etc.)           |
+| `js_fallback_requests` | Requests captured via JS fallback instrumentation     |
+| `ws_sessions`          | WebSocket sessions opened                             |
+| `ws_messages`          | WebSocket frames captured                             |
+| `page_visits`          | Page navigation events recorded                       |
+| `ax_snapshots`         | Accessibility tree snapshots taken                    |
+| `ax_debounce_skips`    | AX snapshots skipped due to debouncing                |
+| `interactions`         | DOM interactions recorded                             |
+| `correlations`         | Interaction↔request correlations inferred             |
+| `cookie_snapshots`     | Cookie jar snapshots taken                            |
+| `db_write_queue_depth` | Current DB write queue depth                          |
+
 
 ## Database Schema
 
 The SQLite database contains the following tables:
 
-| Table | Description |
-|-------|-------------|
-| `browser_sessions` | One row per browser process connection |
-| `target_sessions` | One row per CDP target (page, iframe, etc.) |
-| `page_visits` | Navigation events — each URL load within a target |
-| `network_requests` | HTTP requests with method, URL, headers, timing |
-| `network_responses` | HTTP responses with status, headers, body (up to limit) |
-| `interactions` | DOM events: click, fill, keypress with element context |
-| `ax_snapshots` | Accessibility tree text captures (taken on load + after clicks) |
-| `cookie_snapshots` | Full cookie jar snapshots (browser-level) |
-| `cookies` | Individual cookies per snapshot (name, value, domain, flags) |
-| `websocket_sessions` | WebSocket connection lifecycle |
-| `websocket_messages` | Individual WebSocket frames (sent/received) |
-| `correlations` | Inferred links: interaction → network_request |
-| `metrics` | Time-series operational counters |
+
+| Table                | Description                                                     |
+| -------------------- | --------------------------------------------------------------- |
+| `browser_sessions`   | One row per browser process connection                          |
+| `target_sessions`    | One row per CDP target (page, iframe, etc.)                     |
+| `page_visits`        | Navigation events — each URL load within a target               |
+| `network_requests`   | HTTP requests with method, URL, headers, timing                 |
+| `network_responses`  | HTTP responses with status, headers, body (up to limit)         |
+| `interactions`       | DOM events: click, fill, keypress with element context          |
+| `ax_snapshots`       | Accessibility tree text captures (taken on load + after clicks) |
+| `cookie_snapshots`   | Full cookie jar snapshots (browser-level)                       |
+| `cookies`            | Individual cookies per snapshot (name, value, domain, flags)    |
+| `websocket_sessions` | WebSocket connection lifecycle                                  |
+| `websocket_messages` | Individual WebSocket frames (sent/received)                     |
+| `correlations`       | Inferred links: interaction → network_request                   |
+| `metrics`            | Time-series operational counters                                |
+
 
 ### Example queries
 
@@ -219,13 +258,16 @@ ORDER BY i.timestamp DESC;
 ## Running Tests
 
 ```bash
-# Unit + integration tests (189 tests, ~2s)
+# Unit tests + observability tests (~217 tests, ~2s)
 npm test
 
 # Soak test only (10 seconds)
 npm run test:soak
 
-# All tests including soak (189 + 1 soak, ~13s)
+# Live daemon + real CDP browser (requires Chromium on port 9223 or set RECALL_INTEGRATION_CDP_PORT)
+npm run test:integration
+
+# Everything including soak (~218 tests, ~13s)
 npm run test:all
 ```
 
@@ -237,7 +279,9 @@ Tests use Node's built-in `node:test` runner — no additional test framework re
 recall/
 ├── daemon/
 │   ├── index.js               # Main entry point — wires all modules together
-│   ├── browser-watcher.js     # Watches for browser DevToolsActivePort files
+│   ├── browser-watcher.js     # Browser discovery (profile file, wsUrl, or port)
+│   ├── logger.js              # Structured logs + ring buffer for /logs
+│   ├── metrics.js             # Central counters/gauges/histograms for /metrics
 │   ├── target-session-manager.js  # CDP session lifecycle
 │   ├── network-inspector.js   # Network request/response capture
 │   ├── navigation-tracker.js  # Page visit tracking
@@ -281,13 +325,13 @@ recall/
 
 - **Single machine only** — Recall runs on the same machine as the browser. Remote CDP is not supported.
 - **Chromium only** — Firefox DevTools Protocol (FDTP) is not supported. Only Chromium-based browsers (Chrome, Brave, Edge, Arc) work.
-- **No private/incognito windows** — CDP does not expose incognito targets; those sessions are not captured.
+- **Incognito / extra profiles** — Recall attaches to every `page` and `iframe` target the browser exposes over CDP, including incognito windows (they use a different `browserContextId` but are still regular targets). You must connect to the same running browser instance (for example the profile that has remote debugging enabled). A completely separate Chrome process with debugging disabled is invisible, as expected.
 - **Static assets filtered** — `.js`, `.css`, image, font, and sourcemap requests are filtered out by default to reduce noise. Adjust `EXCLUDED_EXTENSIONS` in `network-inspector.js` if you need them.
 - **Response body capture is best-effort** — Bodies are retrieved via `Network.getResponseBody` after load completes. Streamed or early-terminated responses may fail silently; `body_success_rate` in health metrics tracks this.
 - **AX tree size** — Very complex pages may produce large AX snapshots. The stored tree is capped at 50,000 characters and 20 levels deep.
 - **Cookie values stored plaintext** — Cookie values (excluding `HttpOnly` flags) are stored as-is in SQLite. Secure the database file appropriately.
 - **JS fallback deduplication is approximate** — The 5-second dedup window may miss true duplicates on very slow connections, or may incorrectly suppress distinct rapid-fire requests to the same URL.
-- **Single browser per name** — If two Chrome windows use the same `userDataDir`, only one will be tracked.
+- **Identical network deduplication** — When `capture.dedupeIdenticalNetworkMs` is greater than zero, a repeat call that matches the previous capture in full (including response body) within that window is not stored. Legitimate back-to-back identical API calls are collapsed; set the window to `0` if you need every row.
 
 ## License
 

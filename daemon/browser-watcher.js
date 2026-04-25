@@ -43,11 +43,46 @@ async function readDevToolsPort(filePath) {
 }
 
 /**
+ * Discover the browser-level WebSocket URL by querying the HTTP /json/version
+ * endpoint on a port-based browser config.
+ *
+ * @param {number} port
+ * @returns {Promise<string|null>}  browser WebSocket debugger URL, or null on failure
+ */
+async function discoverWsUrlFromPort(port) {
+  const http = (await import('node:http')).default;
+  return new Promise((resolve) => {
+    const req = http.get(
+      { hostname: '127.0.0.1', port, path: '/json/version', timeout: 5000 },
+      (res) => {
+        let body = '';
+        res.on('data', (chunk) => { body += chunk; });
+        res.on('end', () => {
+          try {
+            const data = JSON.parse(body);
+            resolve(data?.webSocketDebuggerUrl ?? null);
+          } catch {
+            resolve(null);
+          }
+        });
+      }
+    );
+    req.on('error', () => resolve(null));
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+  });
+}
+
+/**
  * BrowserWatcher
  *
  * Watches for Chrome/Chromium-family browsers' DevToolsActivePort file to
  * appear, connects to the browser-level CDP WebSocket, and emits events as
  * connections come and go.
+ *
+ * Three discovery modes (checked in order per browser config entry):
+ *   1. wsUrl      — connect directly to the given WebSocket URL (no file watching)
+ *   2. port       — query GET /json/version on 127.0.0.1:{port} to get the WS URL
+ *   3. userDataDir (default) — watch for DevToolsActivePort file as before
  *
  * Emits:
  *   'browser-connected'    — { browserName, wsUrl, ws, port, wsPath, userDataDir }
@@ -55,7 +90,17 @@ async function readDevToolsPort(filePath) {
  *   'browser-error'        — { browserName, userDataDir, error }
  */
 export class BrowserWatcher extends EventEmitter {
-  /** @param {{ browsers?: Array<{ name: string, userDataDir: string, enabled: boolean }> }} config */
+  /**
+   * @param {{
+   *   browsers?: Array<{
+   *     name: string,
+   *     enabled: boolean,
+   *     wsUrl?: string,
+   *     port?: number,
+   *     userDataDir?: string,
+   *   }>
+   * }} config
+   */
   constructor(config) {
     super();
     this.config = config;
@@ -70,7 +115,16 @@ export class BrowserWatcher extends EventEmitter {
     const browsers = (this.config?.browsers ?? []).filter((b) => b.enabled);
     for (const browser of browsers) {
       this._initState(browser);
-      this._watchBrowser(browser.name);
+      if (browser.wsUrl) {
+        // Mode 1: direct WebSocket URL — connect immediately, no file watching
+        this._connectDirect(browser.name, browser.wsUrl);
+      } else if (browser.port != null && !browser.userDataDir) {
+        // Mode 2: port-only — discover WS URL via /json/version then connect
+        this._watchBrowserByPort(browser.name);
+      } else {
+        // Mode 3: classic DevToolsActivePort file watching
+        this._watchBrowser(browser.name);
+      }
     }
   }
 
@@ -92,10 +146,13 @@ export class BrowserWatcher extends EventEmitter {
   // ── Private ─────────────────────────────────────────────────────────────
 
   _initState(browser) {
-    const userDataDir = expandHome(browser.userDataDir);
+    const userDataDir = browser.userDataDir ? expandHome(browser.userDataDir) : null;
     const state = {
       name: browser.name,
       userDataDir,
+      // Store wsUrl / port for retry use in non-file modes
+      configWsUrl: browser.wsUrl ?? null,
+      configPort: browser.port ?? null,
       enabled: browser.enabled,
       status: 'disconnected',
       ws: null,
@@ -109,6 +166,61 @@ export class BrowserWatcher extends EventEmitter {
     this._states.set(browser.name, state);
     return state;
   }
+
+  // ── Mode 1: direct wsUrl ─────────────────────────────────────────────────
+
+  /**
+   * Connect directly to a known WebSocket URL (no file watching).
+   * Retries with exponential back-off on disconnect/error.
+   *
+   * @param {string} browserName
+   * @param {string} wsUrl
+   */
+  _connectDirect(browserName, wsUrl) {
+    const state = this._states.get(browserName);
+    if (!state || !this.running) return;
+    state.retryCount = 0;
+    this._clearRetryTimer(state);
+    this._connect(browserName, wsUrl);
+  }
+
+  // ── Mode 2: port-based discovery ─────────────────────────────────────────
+
+  /**
+   * Discover the WS URL via /json/version then connect.
+   * Uses poll timer to retry until the browser is available.
+   *
+   * @param {string} browserName
+   */
+  _watchBrowserByPort(browserName) {
+    const state = this._states.get(browserName);
+    if (!state || !this.running) return;
+
+    const tryConnect = async () => {
+      if (!this.running || state.status === 'connected' || state.status === 'connecting') return;
+      const wsUrl = await discoverWsUrlFromPort(state.configPort);
+      if (wsUrl) {
+        state.retryCount = 0;
+        this._clearRetryTimer(state);
+        this._connect(browserName, wsUrl);
+      }
+    };
+
+    // Try immediately
+    tryConnect();
+
+    // Poll until connected
+    this._clearPollTimer(state);
+    state.pollTimer = setInterval(() => {
+      if (!this.running) return;
+      if (state.status === 'disconnected' || state.status === 'error') {
+        tryConnect();
+      }
+    }, POLL_INTERVAL_MS);
+    if (state.pollTimer.unref) state.pollTimer.unref();
+  }
+
+  // ── Mode 3: DevToolsActivePort file watching ──────────────────────────────
 
   _watchBrowser(browserName) {
     const state = this._states.get(browserName);
@@ -208,6 +320,8 @@ export class BrowserWatcher extends EventEmitter {
     this._clearRetryTimer(state);
   }
 
+  // ── Shared connection logic ────────────────────────────────────────────────
+
   _connect(browserName, wsUrl) {
     const state = this._states.get(browserName);
     if (!state || !this.running) return;
@@ -264,7 +378,7 @@ export class BrowserWatcher extends EventEmitter {
         });
       }
       if (this.running) {
-        this._scheduleRetry(browserName);
+        this._scheduleRetry(browserName, wsUrl);
       }
     });
 
@@ -282,21 +396,30 @@ export class BrowserWatcher extends EventEmitter {
     console.error(`[recall:browser-watcher] [${browserName}] error: ${err.message}`);
     this.emit('browser-error', { browserName, userDataDir: state.userDataDir, error: err });
     if (this.running) {
-      this._scheduleRetry(browserName);
+      this._scheduleRetry(browserName, wsUrl);
     }
   }
 
-  _scheduleRetry(browserName) {
+  /**
+   * Schedule a reconnect attempt with exponential back-off.
+   *
+   * @param {string} browserName
+   * @param {string|null} wsUrl  last attempted URL (used for mode 1 / mode 2 retries)
+   */
+  _scheduleRetry(browserName, wsUrl = null) {
     const state = this._states.get(browserName);
     if (!state || !this.running) return;
 
-    const portFilePath = join(state.userDataDir, 'DevToolsActivePort');
-    if (!existsSync(portFilePath)) {
-      // Browser isn't running; wait for the file to reappear via watcher/poll
-      state.status = 'disconnected';
-      return;
+    // Mode 3 (file-based): wait for the file to reappear via watcher/poll
+    if (state.configWsUrl == null && state.configPort == null) {
+      const portFilePath = join(state.userDataDir, 'DevToolsActivePort');
+      if (!existsSync(portFilePath)) {
+        state.status = 'disconnected';
+        return;
+      }
     }
 
+    // Modes 1 & 2 always retry; Mode 3 retries when file still present
     state.retryCount += 1;
     const delay = Math.min(RETRY_BASE_MS * 2 ** (state.retryCount - 1), RETRY_MAX_MS);
     console.log(
@@ -306,12 +429,29 @@ export class BrowserWatcher extends EventEmitter {
     this._clearRetryTimer(state);
     state.retryTimer = setTimeout(async () => {
       if (!this.running) return;
-      const parsed = await readDevToolsPort(portFilePath);
-      if (!parsed) return;
-      const wsUrl = `ws://127.0.0.1:${parsed.port}${parsed.wsPath}`;
-      state.port = parsed.port;
-      state.wsPath = parsed.wsPath;
-      this._connect(browserName, wsUrl);
+
+      if (state.configWsUrl) {
+        // Mode 1: reconnect to the fixed URL
+        this._connect(browserName, state.configWsUrl);
+      } else if (state.configPort != null) {
+        // Mode 2: re-discover via /json/version
+        const discovered = await discoverWsUrlFromPort(state.configPort);
+        if (discovered) {
+          this._connect(browserName, discovered);
+        } else {
+          // Browser not yet available; let poll timer handle it
+          state.status = 'disconnected';
+        }
+      } else {
+        // Mode 3: re-read the port file
+        const portFilePath = join(state.userDataDir, 'DevToolsActivePort');
+        const parsed = await readDevToolsPort(portFilePath);
+        if (!parsed) return;
+        const retryUrl = `ws://127.0.0.1:${parsed.port}${parsed.wsPath}`;
+        state.port = parsed.port;
+        state.wsPath = parsed.wsPath;
+        this._connect(browserName, retryUrl);
+      }
     }, delay);
     if (state.retryTimer.unref) state.retryTimer.unref();
   }

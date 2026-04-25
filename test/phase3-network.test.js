@@ -300,6 +300,76 @@ describe('NetworkInspector: loadingFinished persists request + response to DB', 
   });
 });
 
+// 6b. Identical request+response deduplication (within capture.dedupeIdenticalNetworkMs)
+describe('NetworkInspector: identical network deduplication', () => {
+  const dedupeConfig = {
+    capture: {
+      maxBodySizeBytes: 512 * 1024,
+      dedupeIdenticalNetworkMs: 60_000,
+    },
+  };
+
+  it('persists a single row when two completed loads are byte-identical', async () => {
+    const { inspector, db, browserSessionId, targetSessionDbId } = makeInspector(dedupeConfig);
+    const cdpSend = makeCdpSend({
+      'Network.getResponseBody': { body: '{"hello":"world"}', base64Encoded: false },
+    });
+    inspector.attachToSession({ sessionId: 's1', browserSessionId, targetSessionDbId, cdpSend });
+
+    fireEvent(inspector, 's1', 'Network.requestWillBeSent', makeRequest({ requestId: 'req-a' }));
+    fireEvent(inspector, 's1', 'Network.responseReceived', makeResponse('req-a'));
+    fireEvent(inspector, 's1', 'Network.loadingFinished', {
+      requestId: 'req-a',
+      timestamp: Date.now() / 1000,
+      encodedDataLength: 17,
+    });
+    await waitFor(() => inspector.responseCount === 1);
+
+    fireEvent(inspector, 's1', 'Network.requestWillBeSent', makeRequest({ requestId: 'req-b' }));
+    fireEvent(inspector, 's1', 'Network.responseReceived', makeResponse('req-b'));
+    fireEvent(inspector, 's1', 'Network.loadingFinished', {
+      requestId: 'req-b',
+      timestamp: Date.now() / 1000,
+      encodedDataLength: 17,
+    });
+    await waitFor(() => inspector.identicalNetworkDedupeSkipped === 1);
+
+    const n = db.prepare('SELECT count(*) as n FROM network_requests').get().n;
+    assert.equal(n, 1, 'duplicate identical capture should not insert a second request row');
+    assert.equal(inspector.responseCount, 1);
+    assert.equal(inspector.requestCount, 1);
+
+    db.close();
+  });
+
+  it('stores two rows when dedupeIdenticalNetworkMs is 0', async () => {
+    const { inspector, db, browserSessionId, targetSessionDbId } = makeInspector({
+      capture: { maxBodySizeBytes: 512 * 1024, dedupeIdenticalNetworkMs: 0 },
+    });
+    const cdpSend = makeCdpSend({
+      'Network.getResponseBody': { body: '{"hello":"world"}', base64Encoded: false },
+    });
+    inspector.attachToSession({ sessionId: 's1', browserSessionId, targetSessionDbId, cdpSend });
+
+    for (const rid of ['req-a', 'req-b']) {
+      fireEvent(inspector, 's1', 'Network.requestWillBeSent', makeRequest({ requestId: rid }));
+      fireEvent(inspector, 's1', 'Network.responseReceived', makeResponse(rid));
+      fireEvent(inspector, 's1', 'Network.loadingFinished', {
+        requestId: rid,
+        timestamp: Date.now() / 1000,
+        encodedDataLength: 17,
+      });
+    }
+    await waitFor(() => inspector.responseCount === 2);
+
+    const n = db.prepare('SELECT count(*) as n FROM network_requests').get().n;
+    assert.equal(n, 2);
+    assert.equal(inspector.identicalNetworkDedupeSkipped, 0);
+
+    db.close();
+  });
+});
+
 // 7. Body retrieval failure — getResponseBody throws, capture_success=0, no crash
 describe('NetworkInspector: body retrieval failure sets capture_success=0', () => {
   let inspector, db, browserSessionId, targetSessionDbId;

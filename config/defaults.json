@@ -15,7 +15,9 @@
     "dbPath": "./recall.db"
   },
   "capture": {
+    "bisectCapture": "full",
     "maxBodySizeBytes": 524288,
+    "getResponseBodyTimeoutMs": 30000,
     "maxWsPayloadBytes": 65536,
     "axSnapshotDebounceMs": 500,
     "captureInteractions": true,
@@ -25,10 +27,45 @@
     "captureWebSockets": true,
     "jsFallbackEnabled": false,
     "excludeDomains": [],
-    "excludeUrlPatterns": []
+    "excludeUrlPatterns": [],
+    "dedupeIdenticalNetworkMs": 5000,
+    "dedupeApiMs": 30000,
+    "dedupeStaticMs": 600000,
+    "dedupeDocMs": 60000,
+    "intelligentTruncation": true,
+    "maxJsonDepth": 6,
+    "maxJsonArrayItems": 50,
+    "stripHtmlNoise": true,
+    "excludeTrackerPatterns": [
+      "analytics", "telemetry", "tracking", "beacon",
+      "pixel", "gtag", "collect", "ping", "heartbeat",
+      "metrics", "rum", "sentry", "datadog", "newrelic",
+      "hotjar", "mixpanel", "segment", "amplitude"
+    ]
   },
   "health": {
     "port": 7331,
     "logLevel": "info"
+  },
+  "knowledge": {
+    "enabled": true,
+    "extractorDebounceMs": 2000,
+    "maxExamplesPerEndpoint": 3,
+    "domainDocUpdateIntervalMs": 30000
+  },
+  "mcp": {
+    "enabled": false,
+    "transport": "stdio",
+    "httpPort": 7332,
+    "replayAllowMutations": false,
+    "replayAllowedDomains": []
+  },
+  "observability": {
+    "logLevel": "info",
+    "logToFile": false,
+    "logFilePath": "./recall.log",
+    "metricsRetentionMs": 3600000,
+    "maxLogBufferSize": 500,
+    "histogramBuckets": [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000]
   }
 }

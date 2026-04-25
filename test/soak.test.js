@@ -161,6 +161,7 @@ describe('Soak test', { timeout: 20_000 }, () => {
         captureInteractions: true,
         captureNetwork: true,
         jsFallbackEnabled: false,
+        stripDynamicDebuggerPrelude: false,
       },
     };
 

@@ -633,7 +633,7 @@ describe('Phase 7 — Health endpoint metrics', () => {
     };
 
     const port = 17890 + Math.floor(Math.random() * 100);
-    healthServer = startHealthServer({ port }, () => metrics);
+    healthServer = startHealthServer({ port }, null, () => metrics);
 
     await new Promise((resolve) => {
       if (healthServer.server.listening) return resolve();
@@ -665,7 +665,7 @@ describe('Phase 7 — Health endpoint metrics', () => {
     };
 
     const port = 17990 + Math.floor(Math.random() * 100);
-    healthServer = startHealthServer({ port }, () => metrics);
+    healthServer = startHealthServer({ port }, null, () => metrics);
 
     await new Promise((resolve) => {
       if (healthServer.server.listening) return resolve();

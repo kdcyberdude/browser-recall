@@ -6,9 +6,12 @@
   "main": "daemon/index.js",
   "scripts": {
     "start": "node daemon/index.js",
-    "test": "node --test test/phase0-scaffold.test.js test/phase1-connection.test.js test/phase2-targets.test.js test/phase3-network.test.js test/phase4-navigation.test.js test/phase5-ax-interactions.test.js test/phase6-correlation.test.js test/phase7-cookies-websockets.test.js test/phase8-fallback.test.js",
+    "mcp": "node mcp/index.js",
+    "test": "node --test test/phase0-scaffold.test.js test/phase1-connection.test.js test/phase2-targets.test.js test/phase3-network.test.js test/phase4-navigation.test.js test/phase5-ax-interactions.test.js test/phase6-correlation.test.js test/phase7-cookies-websockets.test.js test/phase8-fallback.test.js test/observability.test.js",
     "test:soak": "node --test --test-timeout=20000 test/soak.test.js",
-    "test:all": "node --test --test-timeout=20000 test/phase0-scaffold.test.js test/phase1-connection.test.js test/phase2-targets.test.js test/phase3-network.test.js test/phase4-navigation.test.js test/phase5-ax-interactions.test.js test/phase6-correlation.test.js test/phase7-cookies-websockets.test.js test/phase8-fallback.test.js test/soak.test.js"
+    "test:integration": "node --test --test-timeout=30000 test/integration.test.js",
+    "test:all": "node --test --test-timeout=20000 test/phase0-scaffold.test.js test/phase1-connection.test.js test/phase2-targets.test.js test/phase3-network.test.js test/phase4-navigation.test.js test/phase5-ax-interactions.test.js test/phase6-correlation.test.js test/phase7-cookies-websockets.test.js test/phase8-fallback.test.js test/observability.test.js test/soak.test.js",
+    "wipe-db": "node scripts/wipe-db.js"
   },
   "dependencies": {
     "better-sqlite3": "^9.4.3",

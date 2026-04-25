@@ -31,6 +31,7 @@ const DEFAULT_CONFIG = {
     axSnapshotDebounceMs: 500,
     captureAx: true,
     captureInteractions: true,
+    stripDynamicDebuggerPrelude: false,
   },
 };
 

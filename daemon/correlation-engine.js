@@ -6,6 +6,10 @@ import {
 import { getRecentUncorrelatedInteractions } from '../storage/writers/interactions.js';
 import { getRecentRequestsBySession } from '../storage/writers/network-requests.js';
 import { getSnapshotsAfter, getSnapshotBefore } from '../storage/writers/ax-snapshots.js';
+import { log } from './logger.js';
+import { metrics, M } from './metrics.js';
+
+const _log = log.child('correlation-engine');
 
 /**
  * How long (ms) to look back when querying uncorrelated interactions / requests.
@@ -154,6 +158,8 @@ export class CorrelationEngine extends EventEmitter {
     for (const sessionId of sessionIds) {
       this._correlateSession(sessionId);
     }
+    metrics.increment(M.CORR_PASS);
+    _log.debug('correlation-pass', { sessions: sessionIds.length });
   }
 
   stop() {
@@ -258,7 +264,10 @@ export class CorrelationEngine extends EventEmitter {
       }
 
       if (!bestInteraction) continue;
-      if (correlationExists(this.db, bestInteraction.id, req.id)) continue;
+      if (correlationExists(this.db, bestInteraction.id, req.id)) {
+        metrics.increment(M.CORR_SKIPPED_DUPLICATE);
+        continue;
+      }
 
       const correlationId = insertCorrelation(this.db, {
         interaction_id: bestInteraction.id,
@@ -270,6 +279,7 @@ export class CorrelationEngine extends EventEmitter {
         created_at: new Date().toISOString(),
       });
       this._correlationCount++;
+      metrics.increment(M.CORR_INTERACTION_REQUEST);
       this.emit('correlation', {
         correlationId,
         type: 'interaction_triggered_request',
@@ -382,6 +392,7 @@ export class CorrelationEngine extends EventEmitter {
           created_at: new Date().toISOString(),
         });
         this._correlationCount++;
+        metrics.increment(M.CORR_REQUEST_STATE);
         this.emit('correlation', {
           correlationId,
           type: 'request_caused_state_change',
@@ -439,6 +450,7 @@ export class CorrelationEngine extends EventEmitter {
           created_at: new Date().toISOString(),
         });
         this._correlationCount++;
+        metrics.increment(M.CORR_INTERACTION_STATE);
         this.emit('correlation', {
           correlationId,
           type: 'interaction_caused_state_change',

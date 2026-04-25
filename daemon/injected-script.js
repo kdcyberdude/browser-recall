@@ -14,6 +14,132 @@
   if (window.__recallInjected) return;
   window.__recallInjected = true;
 
+  // ── Neutralize devtools-detection (disable-devtool and similar) ─────────────
+  //
+  // Multi-layer defence so that no single bypass failing can let detection through.
+  // All layers must remain intact even if the site re-initialises its scripts.
+  try {
+
+    // ── Layer A: Pre-stub DisableDevtool as non-writable/non-configurable ──────
+    // disable-devtool's IIFE ends with:  globalThis.DisableDevtool = t()
+    // If we define the property as non-configurable before that runs, the
+    // assignment silently fails in non-strict mode.  The detection loop never
+    // starts because DisableDevtool() (our stub) returns {success:false} immediately.
+    (function() {
+      var stub = function() { return { success: false, reason: 'blocked' }; };
+      stub.isRunning = false;
+      stub.isSuspend = true;
+      stub.version = '0.0.0';
+      try {
+        Object.defineProperty(window, 'DisableDevtool', {
+          value: stub,
+          writable: false,
+          configurable: false,
+          enumerable: true,
+        });
+      } catch(e) {}
+    })();
+
+    // ── Layer B: console.log/table wrapper (DateToString + FuncToString + DefineId) ──
+    // disable-devtool detectors 3 & 4 pass a Date/Function with a counting toString()
+    // to console.log. When Runtime.enable is active, CDP calls toString() a second time
+    // when serialising the consoleAPICalled event — pushing the counter to ≥2.
+    // Wrapping console.log so we pre-convert those objects prevents the second call.
+    var _origLog   = console.log.bind(console);
+    var _origTable = console.table ? console.table.bind(console) : null;
+
+    function _sanitizeArgs(args) {
+      var out = [], a, ts;
+      for (var i = 0; i < args.length; i++) {
+        a = args[i];
+        if (a === null || (typeof a !== 'object' && typeof a !== 'function')) {
+          out.push(a); continue;
+        }
+        try {
+          ts = a.toString;
+          if (typeof ts === 'function' &&
+              ts !== Object.prototype.toString &&
+              ts !== Function.prototype.toString &&
+              ts !== Date.prototype.toString) {
+            out.push(String(a)); continue; // fires counter once — below threshold
+          }
+        } catch(e) {}
+        try { out.push(JSON.stringify(a)); } catch(e) { out.push(String(a)); }
+      }
+      return out;
+    }
+
+    console.log = function() {
+      var args = Array.prototype.slice.call(arguments);
+      // Preserve __RECALL__ prefixed strings from our own injected script
+      if (args.length > 0 && typeof args[0] === 'string' &&
+          (args[0].indexOf('__RECALL__') === 0 || args[0].indexOf('__RECALL_NETWORK__') === 0)) {
+        return _origLog.apply(console, args);
+      }
+      return _origLog.apply(console, _sanitizeArgs(args));
+    };
+    if (_origTable) {
+      console.table = function() {
+        return _origTable.apply(console, _sanitizeArgs(Array.prototype.slice.call(arguments)));
+      };
+    }
+
+    // ── Layer C: Spoof window dimensions (Size detector, type 2) ────────────
+    Object.defineProperty(window, 'outerWidth',  { get: function(){ return window.innerWidth;  }, configurable: true });
+    Object.defineProperty(window, 'outerHeight', { get: function(){ return window.innerHeight; }, configurable: true });
+
+    // ── Layer D: Intercept setInterval to kill the detection poll loop ───────
+    // disable-devtool's main loop: setInterval(detectFn, 500).
+    // We wrap setInterval so any callback that references detection keywords
+    // in its source is replaced with a no-op. Also kills the loop if DisableDevtool
+    // somehow runs (bundled code, different URL, etc.).
+    var _origSetInterval = window.setInterval;
+    window.setInterval = function(fn, delay) {
+      try {
+        var src = (typeof fn === 'function') ? fn.toString() : '';
+        if (src.indexOf('isSuspend') !== -1 ||
+            src.indexOf('onDevToolOpen') !== -1 ||
+            src.indexOf('DetectorType') !== -1 ||
+            src.indexOf('clearIntervalWhenDevOpenTrigger') !== -1) {
+          // Return a real timer ID for a no-op so clearInterval still works
+          return _origSetInterval(function(){}, 9999999);
+        }
+      } catch(e) {}
+      return _origSetInterval.apply(this, arguments);
+    };
+
+    // ── Layer E: Neutralize DefineId detector (type 1) ──────────────────────
+    // Belt-and-suspenders: Layer B's console.log wrapper already covers this.
+    if (typeof Element !== 'undefined' && Element.prototype.__defineGetter__) {
+      var _origDefineGetter = Element.prototype.__defineGetter__;
+      Element.prototype.__defineGetter__ = function(prop, fn) {
+        if (prop === 'id') return;
+        return _origDefineGetter.call(this, prop, fn);
+      };
+    }
+
+    // ── Layer F: Block script tags with disable-devtool in src ──────────────
+    var _origCreateElement = document.createElement.bind(document);
+    document.createElement = function(tag) {
+      var el = _origCreateElement(tag);
+      if (typeof tag === 'string' && tag.toLowerCase() === 'script') {
+        var _srcDesc = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'src');
+        Object.defineProperty(el, 'src', {
+          set: function(val) {
+            if (typeof val === 'string' && val.indexOf('disable-devtool') !== -1) return;
+            if (_srcDesc && _srcDesc.set) _srcDesc.set.call(this, val);
+          },
+          get: function() { return (_srcDesc && _srcDesc.get) ? _srcDesc.get.call(this) : ''; },
+          configurable: true,
+        });
+      }
+      return el;
+    };
+
+  } catch(e) {
+    // Never break the page
+  }
+
   // ── Helpers ────────────────────────────────────────────────────────────────
 
   /**

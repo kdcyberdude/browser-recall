@@ -3,6 +3,10 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { insertInteraction } from '../storage/writers/interactions.js';
+import { log } from './logger.js';
+import { metrics, M } from './metrics.js';
+
+const _log = log.child('interaction-logger');
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -12,9 +16,27 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const RECALL_PREFIX = '__RECALL__';
 
 /**
+ * When true, Page.addScriptToEvaluateOnNewDocument uses runImmediately: false so the
+ * injected script does not run on the current document — only on the next navigation.
+ * Skipping immediate execution on empty / about: shells avoids races with sites that
+ * open `about:blank` then assign the real URL (e.g. Kaggle notebooks in a new tab).
+ *
+ * @param {string|undefined|null} urlAtAttach  Target.url from CDP at attach time
+ * @returns {boolean}
+ */
+function shouldDeferScriptInjection(urlAtAttach) {
+  if (urlAtAttach === undefined || urlAtAttach === null) return false;
+  const s = String(urlAtAttach).trim();
+  if (s === '' || s === 'about:blank') return true;
+  if (s.toLowerCase().startsWith('about:')) return true;
+  return false;
+}
+
+/**
  * InteractionLogger
  *
- * Injects injected-script.js into each new document via
+ * Optionally injects strip-dynamic-debugger-prelude.js first (eval/Function
+ * debugger stripping), then injected-script.js into each new document via
  * Page.addScriptToEvaluateOnNewDocument and listens for
  * Runtime.consoleAPICalled events bearing the __RECALL__ prefix.
  * Persists interaction rows (click, fill, keypress) to the DB.
@@ -44,6 +66,7 @@ export class InteractionLogger extends EventEmitter {
      *   navigationTracker: object|null,
      *   axSnapshotter: object|null,
      *   scriptIdentifier: string|null,
+     *   urlAtAttach: string|undefined|null,
      * }>}
      */
     this._sessions = new Map();
@@ -62,6 +85,19 @@ export class InteractionLogger extends EventEmitter {
     } catch (err) {
       console.error('[interaction-logger] failed to load injected-script.js:', err.message);
       this._injectedScriptText = '';
+    }
+
+    try {
+      this._debuggerStripPreludeText = readFileSync(
+        join(__dirname, 'strip-dynamic-debugger-prelude.js'),
+        'utf8'
+      );
+    } catch (err) {
+      console.error(
+        '[interaction-logger] failed to load strip-dynamic-debugger-prelude.js:',
+        err.message
+      );
+      this._debuggerStripPreludeText = '';
     }
   }
 
@@ -85,9 +121,18 @@ export class InteractionLogger extends EventEmitter {
    *   cdpSend: Function,
    *   navigationTracker?: object,
    *   axSnapshotter?: object,
+   *   urlAtAttach?: string|null,
    * }} opts
    */
-  attachToSession({ sessionId, browserSessionId, targetSessionDbId, cdpSend, navigationTracker, axSnapshotter }) {
+  attachToSession({
+    sessionId,
+    browserSessionId,
+    targetSessionDbId,
+    cdpSend,
+    navigationTracker,
+    axSnapshotter,
+    urlAtAttach,
+  }) {
     if (this._sessions.has(sessionId)) return;
 
     this._sessions.set(sessionId, {
@@ -97,6 +142,7 @@ export class InteractionLogger extends EventEmitter {
       navigationTracker: navigationTracker ?? null,
       axSnapshotter: axSnapshotter ?? null,
       scriptIdentifier: null,
+      urlAtAttach: urlAtAttach ?? null,
     });
 
     // Inject the script into new documents for this session
@@ -148,16 +194,44 @@ export class InteractionLogger extends EventEmitter {
     const state = this._sessions.get(sessionId);
     if (!state || !this._injectedScriptText) return;
 
+    // Bisection: RECALL_DISABLE_INJECTION=1 skips only the addScriptToEvaluateOnNewDocument
+    // call but keeps the rest of InteractionLogger (so we can tell whether the script
+    // itself, the Runtime.consoleAPICalled listener, or something else is at fault).
+    if (process.env.RECALL_DISABLE_INJECTION === '1') {
+      console.log('[interaction-logger] injection SKIPPED (RECALL_DISABLE_INJECTION)');
+      return;
+    }
+
+    const defer = shouldDeferScriptInjection(state.urlAtAttach);
+
+    const preludeOn =
+      process.env.RECALL_STRIP_DYNAMIC_DEBUGGER_PRELUDE !== '0' &&
+      String(process.env.RECALL_STRIP_DYNAMIC_DEBUGGER_PRELUDE ?? '').toLowerCase() !==
+        'false' &&
+      this.config?.capture?.stripDynamicDebuggerPrelude !== false;
+
     try {
+      // Strip `debugger;` from eval()/Function() sources on each new document — runs
+      // before the JS-fallback flag and main recall script so dynamic widget code
+      // sees patched eval/Function first.
+      if (preludeOn && this._debuggerStripPreludeText) {
+        await state.cdpSend('Page.addScriptToEvaluateOnNewDocument', {
+          source: this._debuggerStripPreludeText,
+          ...(defer ? { runImmediately: false } : {}),
+        });
+      }
+
       // When JS fallback is enabled, set the flag BEFORE the main script runs
       if (this.config?.capture?.jsFallbackEnabled) {
         await state.cdpSend('Page.addScriptToEvaluateOnNewDocument', {
           source: 'window.__RECALL_JS_FALLBACK_ENABLED = true;',
+          ...(defer ? { runImmediately: false } : {}),
         });
       }
 
       const result = await state.cdpSend('Page.addScriptToEvaluateOnNewDocument', {
         source: this._injectedScriptText,
+        ...(defer ? { runImmediately: false } : {}),
       });
       state.scriptIdentifier = result?.identifier ?? null;
     } catch (err) {
@@ -194,6 +268,8 @@ export class InteractionLogger extends EventEmitter {
       data = JSON.parse(raw.slice(RECALL_PREFIX.length));
     } catch (err) {
       // Malformed payload — ignore
+      metrics.increment(M.INTERACTION_PARSE_FAILED);
+      _log.warn('interaction-parse-failed', { error: err.message });
       return;
     }
 
@@ -241,6 +317,12 @@ export class InteractionLogger extends EventEmitter {
       });
 
       this._interactionCount++;
+
+      const itype = (data.type ?? '').toLowerCase();
+      if (itype === 'click') metrics.increment(M.INTERACTION_CLICK);
+      else if (itype === 'fill') metrics.increment(M.INTERACTION_FILL);
+      else if (itype === 'keypress') metrics.increment(M.INTERACTION_KEYPRESS);
+      _log.debug('interaction-captured', { type: data.type, elementTag: data.tag, elementRole: data.role });
 
       this.emit('interaction', {
         sessionId,

@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { metrics, M } from '../daemon/metrics.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -29,6 +30,27 @@ function openDb(dbPath = './recall.db') {
 export function runSchema(db) {
   const sql = readFileSync(join(__dirname, 'schema.sql'), 'utf8');
   db.exec(sql);
+  migrateNetworkResponses(db);
+}
+
+/**
+ * Add columns to network_responses on existing databases (CREATE TABLE IF NOT EXISTS
+ * does not alter existing tables).
+ *
+ * @param {import('better-sqlite3').Database} db
+ */
+function migrateNetworkResponses(db) {
+  const cols = db.prepare(`PRAGMA table_info(network_responses)`).all();
+  const names = new Set(cols.map((/** @type {{ name: string }} */ c) => c.name));
+  if (!names.has('content_hash')) {
+    db.exec(`ALTER TABLE network_responses ADD COLUMN content_hash TEXT`);
+  }
+  if (!names.has('dedupe_of_response_id')) {
+    db.exec(`ALTER TABLE network_responses ADD COLUMN dedupe_of_response_id INTEGER REFERENCES network_responses(id)`);
+  }
+  db.exec(
+    `CREATE INDEX IF NOT EXISTS idx_network_responses_content_hash ON network_responses(content_hash)`,
+  );
 }
 
 /** Singleton DB instance, lazily opened. */
@@ -88,13 +110,23 @@ const DB_WRITE_QUEUE_WARN_THRESHOLD = 100;
  */
 export function trackWrite(fn) {
   _dbWriteQueueDepth++;
+  metrics.gauge(M.DB_WRITE_QUEUE_DEPTH, _dbWriteQueueDepth);
   if (_dbWriteQueueDepth > DB_WRITE_QUEUE_WARN_THRESHOLD) {
     console.warn(`[db] write queue depth ${_dbWriteQueueDepth} exceeds threshold ${DB_WRITE_QUEUE_WARN_THRESHOLD}`);
   }
+  const startMs = Date.now();
   try {
-    return fn();
+    const result = fn();
+    const durationMs = Date.now() - startMs;
+    metrics.increment(M.DB_WRITE_TOTAL);
+    metrics.timing(M.DB_WRITE_DURATION, durationMs);
+    return result;
+  } catch (err) {
+    metrics.increment(M.DB_WRITE_ERROR);
+    throw err;
   } finally {
     _dbWriteQueueDepth--;
+    metrics.gauge(M.DB_WRITE_QUEUE_DEPTH, _dbWriteQueueDepth);
   }
 }
 

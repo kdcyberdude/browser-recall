@@ -177,8 +177,10 @@ function makeDb() {
 /**
  * Build a TargetSessionManager wired to a MockCdpServer.
  * Returns { tsm, server, ws, db, browserSessionId, close }
+ * @param {((s: MockCdpServer) => void) | undefined} serverCustomizer
+ * @param {object} [tsmConfig]  optional config passed to TargetSessionManager (e.g. capture flags)
  */
-async function setup(serverCustomizer) {
+async function setup(serverCustomizer, tsmConfig = {}) {
   const server = new MockCdpServer();
   // Default handlers
   server
@@ -191,7 +193,7 @@ async function setup(serverCustomizer) {
   await server.start();
 
   const { db, browserSessionId } = makeDb();
-  const tsm = new TargetSessionManager({}, db);
+  const tsm = new TargetSessionManager(tsmConfig, db);
 
   // Connect a WebSocket client to our mock server
   const { default: WebSocket } = await import('ws');
@@ -332,6 +334,233 @@ describe('TargetSessionManager: target-attached event', () => {
     assert.equal(attachedEvt.url, 'https://example.com');
     assert.ok(typeof attachedEvt.dbRowId === 'number' || typeof attachedEvt.dbRowId === 'bigint',
       'dbRowId should be a number');
+  });
+});
+
+// 3a. Debugger.setSkipAllPauses — skip breakpoints / debugger; in attached pages
+describe('TargetSessionManager: skipAllDebuggerPauses', () => {
+  afterEach(() => {
+    delete process.env.RECALL_SKIP_ALL_PAUSES;
+  });
+
+  it('sends Debugger.enable then setSkipAllPauses({ skip: true }) after Page/Network/Runtime', async () => {
+    const cmds = [];
+    const ctx = await setup((s) => {
+      for (const m of [
+        'Page.enable',
+        'Network.enable',
+        'Runtime.enable',
+        'Debugger.enable',
+        'Debugger.setSkipAllPauses',
+      ]) {
+        s.on(m, (params) => {
+          cmds.push({ m, params });
+          return {};
+        });
+      }
+    });
+
+    await ctx.tsm.attachToBrowser({
+      browserName: 'test',
+      ws: ctx.ws,
+      browserSessionId: ctx.browserSessionId,
+    });
+
+    ctx.server.sendEvent({
+      method: 'Target.attachedToTarget',
+      params: {
+        sessionId: 'session-dbg',
+        targetInfo: {
+          targetId: 'target-dbg',
+          type: 'page',
+          url: 'https://example.com/',
+        },
+        waitingForDebugger: false,
+      },
+    });
+
+    await waitFor(() => cmds.some((c) => c.m === 'Debugger.setSkipAllPauses'));
+    const idxPage = cmds.findIndex((c) => c.m === 'Page.enable');
+    const idxSkip = cmds.findIndex((c) => c.m === 'Debugger.setSkipAllPauses');
+    assert.ok(idxPage >= 0 && idxSkip > idxPage);
+    const skip = cmds.find((c) => c.m === 'Debugger.setSkipAllPauses');
+    assert.equal(skip.params.skip, true);
+    await ctx.close();
+  });
+
+  it('does not send Debugger.* when RECALL_SKIP_ALL_PAUSES=0', async () => {
+    process.env.RECALL_SKIP_ALL_PAUSES = '0';
+    const cmds = [];
+    const ctx = await setup((s) => {
+      s.on('Debugger.enable', () => {
+        cmds.push('Debugger.enable');
+        return {};
+      });
+      s.on('Debugger.setSkipAllPauses', () => {
+        cmds.push('skip');
+        return {};
+      });
+    });
+
+    await ctx.tsm.attachToBrowser({
+      browserName: 'test',
+      ws: ctx.ws,
+      browserSessionId: ctx.browserSessionId,
+    });
+
+    ctx.server.sendEvent({
+      method: 'Target.attachedToTarget',
+      params: {
+        sessionId: 'session-no-skip',
+        targetInfo: {
+          targetId: 'target-no-skip',
+          type: 'page',
+          url: 'https://example.com/',
+        },
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(cmds.length, 0);
+    await ctx.close();
+  });
+
+  it('does not send Debugger.* when capture.skipAllDebuggerPauses is false', async () => {
+    const cmds = [];
+    const ctx = await setup(
+      (s) => {
+        s.on('Debugger.enable', () => {
+          cmds.push('e');
+          return {};
+        });
+      },
+      { capture: { skipAllDebuggerPauses: false } }
+    );
+
+    await ctx.tsm.attachToBrowser({
+      browserName: 'test',
+      ws: ctx.ws,
+      browserSessionId: ctx.browserSessionId,
+    });
+
+    ctx.server.sendEvent({
+      method: 'Target.attachedToTarget',
+      params: {
+        sessionId: 'session-cfg-off',
+        targetInfo: {
+          targetId: 'target-cfg-off',
+          type: 'page',
+          url: 'https://example.com/',
+        },
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(cmds.length, 0);
+    await ctx.close();
+  });
+});
+
+// 3b. Target.attachedToTarget with waitingForDebugger=true → auto-resume
+describe('TargetSessionManager: waitingForDebugger auto-resume', () => {
+  let ctx;
+  let resumeCalls;
+
+  beforeEach(async () => {
+    resumeCalls = [];
+    ctx = await setup((s) => {
+      s.on('Runtime.enable', () => {
+        resumeCalls.push('Runtime.enable');
+        return {};
+      });
+      s.on('Runtime.runIfWaitingForDebugger', () => {
+        resumeCalls.push('Runtime.runIfWaitingForDebugger');
+        return {};
+      });
+    });
+  });
+
+  afterEach(() => {
+    delete process.env.RECALL_RESUME_PAUSED_TARGETS;
+    return ctx.close();
+  });
+
+  it('auto-calls Runtime.enable then Runtime.runIfWaitingForDebugger when waitingForDebugger=true', async () => {
+    await ctx.tsm.attachToBrowser({
+      browserName: 'test',
+      ws: ctx.ws,
+      browserSessionId: ctx.browserSessionId,
+    });
+
+    ctx.server.sendEvent({
+      method: 'Target.attachedToTarget',
+      params: {
+        sessionId: 'session-paused',
+        targetInfo: {
+          targetId: 'target-paused',
+          type: 'page',
+          url: 'about:blank',
+          openerId: 'target-opener',
+        },
+        waitingForDebugger: true,
+      },
+    });
+
+    await waitFor(() => resumeCalls.length >= 2);
+    assert.equal(resumeCalls[0], 'Runtime.enable');
+    assert.equal(resumeCalls[1], 'Runtime.runIfWaitingForDebugger');
+  });
+
+  it('does NOT call Runtime.runIfWaitingForDebugger when RECALL_RESUME_PAUSED_TARGETS=0', async () => {
+    process.env.RECALL_RESUME_PAUSED_TARGETS = '0';
+
+    await ctx.tsm.attachToBrowser({
+      browserName: 'test',
+      ws: ctx.ws,
+      browserSessionId: ctx.browserSessionId,
+    });
+
+    // service_worker: no Page/Network/Runtime.enable from TSM, so any
+    // Runtime.* here is purely from the paused-target resume path.
+    ctx.server.sendEvent({
+      method: 'Target.attachedToTarget',
+      params: {
+        sessionId: 'session-paused-2',
+        targetInfo: {
+          targetId: 'target-paused-2',
+          type: 'service_worker',
+          url: 'about:blank',
+        },
+        waitingForDebugger: true,
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(resumeCalls.length, 0);
+  });
+
+  it('does NOT call resume CDP when waitingForDebugger is absent / false', async () => {
+    await ctx.tsm.attachToBrowser({
+      browserName: 'test',
+      ws: ctx.ws,
+      browserSessionId: ctx.browserSessionId,
+    });
+
+    ctx.server.sendEvent({
+      method: 'Target.attachedToTarget',
+      params: {
+        sessionId: 'session-running',
+        targetInfo: {
+          targetId: 'target-running',
+          type: 'service_worker',
+          url: 'https://example.com/sw.js',
+        },
+        waitingForDebugger: false,
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(resumeCalls.length, 0);
   });
 });
 

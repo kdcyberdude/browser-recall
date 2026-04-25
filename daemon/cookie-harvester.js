@@ -52,9 +52,18 @@ export class CookieHarvester extends EventEmitter {
    * @param {{ browserName: string, browserSessionId: number, cdpClient: object }} opts
    *   cdpClient must have a `.send(method, params)` method.
    */
-  attachToBrowser({ browserName, browserSessionId, cdpClient }) {
+  async attachToBrowser({ browserName, browserSessionId, cdpClient }) {
     // Tear down any previous state for this browser
     this._detachBrowser(browserName);
+
+    // Try to enable Network at the browser level (needed for getAllCookies).
+    // This may fail on some Chrome versions — that's fine, we handle it gracefully.
+    try {
+      await cdpClient.send('Network.enable', {});
+    } catch {
+      // Not fatal — Network.getAllCookies will still be attempted; if it fails
+      // we log a warning in takeCookieSnapshot.
+    }
 
     const intervalMs = this.config?.capture?.cookieIntervalMs ?? DEFAULT_INTERVAL_MS;
 
@@ -116,10 +125,19 @@ export class CookieHarvester extends EventEmitter {
     let cookies = [];
 
     try {
+      // browser-level Network.getAllCookies (works when the browser-level CDP
+      // connection supports it; Brave in DevTools-active-port mode often does not).
       const result = await cdpClient.send('Network.getAllCookies', {});
       cookies = result?.cookies ?? [];
-    } catch (err) {
-      console.warn(`[cookie-harvester] Network.getAllCookies failed for ${browserName}:`, err.message);
+    } catch {
+      // Fall back to Storage.getCookies which is available even without a
+      // browser-level Network domain. This returns the same set of cookies.
+      try {
+        const result = await cdpClient.send('Storage.getCookies', {});
+        cookies = result?.cookies ?? [];
+      } catch (err) {
+        console.warn(`[cookie-harvester] cookie harvest failed for ${browserName}:`, err.message);
+      }
     }
 
     const capturedAt = new Date().toISOString();

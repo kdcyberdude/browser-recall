@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Recall — Observability</title>
+<style>
+  :root {
+    --bg: #0d0d0f;
+    --surface: #141416;
+    --surface2: #1c1c1f;
+    --border: #2a2a2e;
+    --text: #e8e8ea;
+    --muted: #666;
+    --accent: #4f8ef7;
+    --green: #34c57a;
+    --yellow: #f0c040;
+    --red: #e05c5c;
+    --orange: #e8894a;
+    --purple: #a678f5;
+    --cyan: #38c4d8;
+  }
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: var(--bg); color: var(--text); font: 13px/1.5 ui-monospace, 'SF Mono', Menlo, monospace; }
+
+  header {
+    display: flex; align-items: center; gap: 12px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+    position: sticky; top: 0; z-index: 10;
+  }
+  header h1 { font-size: 13px; font-weight: 600; letter-spacing: .04em; color: var(--accent); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+  .dot.live { background: var(--green); box-shadow: 0 0 6px var(--green); }
+  .spacer { flex: 1; }
+
+  .toolbar {
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+    flex-wrap: wrap;
+  }
+  .filter-btn {
+    padding: 3px 10px; border-radius: 12px; border: 1px solid var(--border);
+    background: transparent; color: var(--muted); font: inherit; cursor: pointer;
+    font-size: 11px; letter-spacing: .03em;
+    transition: all .15s;
+  }
+  .filter-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .filter-btn:hover:not(.active) { border-color: var(--accent); color: var(--text); }
+
+  input[type=search] {
+    background: var(--surface2); border: 1px solid var(--border); color: var(--text);
+    font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 6px; width: 240px;
+    outline: none;
+  }
+  input[type=search]:focus { border-color: var(--accent); }
+
+  .pause-btn {
+    margin-left: auto; padding: 3px 10px; border-radius: 6px;
+    border: 1px solid var(--border); background: transparent;
+    color: var(--muted); font: inherit; font-size: 11px; cursor: pointer;
+  }
+  .pause-btn.paused { color: var(--yellow); border-color: var(--yellow); }
+
+  #stats {
+    display: flex; gap: 16px;
+    padding: 6px 16px;
+    border-bottom: 1px solid var(--border);
+    font-size: 11px; color: var(--muted);
+    background: var(--surface);
+  }
+  .stat { display: flex; align-items: center; gap: 5px; }
+  .stat-val { color: var(--text); font-weight: 600; }
+
+  #timeline {
+    height: calc(100vh - 136px);
+    overflow-y: auto;
+  }
+
+  .event-row {
+    display: grid;
+    grid-template-columns: 88px 96px 1fr auto;
+    align-items: center;
+    gap: 0 12px;
+    padding: 5px 16px;
+    border-bottom: 1px solid transparent;
+    cursor: pointer;
+    transition: background .1s;
+  }
+  .event-row:hover { background: var(--surface2); }
+  .event-row.selected { background: #1a2030; border-bottom-color: var(--accent); }
+
+  .ev-time { color: var(--muted); font-size: 11px; white-space: nowrap; }
+  .ev-kind {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 11px; font-weight: 600; letter-spacing: .04em;
+    white-space: nowrap;
+  }
+  .ev-kind .badge {
+    width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0;
+  }
+  .ev-main { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+  .ev-meta { font-size: 11px; color: var(--muted); white-space: nowrap; }
+
+  /* Kind colours */
+  .kind-navigation .badge { background: var(--accent); }
+  .kind-navigation .ev-kind { color: var(--accent); }
+  .kind-network    .badge { background: var(--green); }
+  .kind-network    .ev-kind { color: var(--green); }
+  .kind-interaction .badge { background: var(--orange); }
+  .kind-interaction .ev-kind { color: var(--orange); }
+  .kind-ax_snapshot .badge { background: var(--purple); }
+  .kind-ax_snapshot .ev-kind { color: var(--purple); }
+  .kind-cookie_snapshot .badge { background: var(--cyan); }
+  .kind-cookie_snapshot .ev-kind { color: var(--cyan); }
+
+  .status-ok   { color: var(--green); }
+  .status-err  { color: var(--red); }
+  .status-warn { color: var(--yellow); }
+
+  /* Detail panel */
+  #detail {
+    position: fixed; right: 0; top: 0; bottom: 0;
+    width: 420px;
+    background: var(--surface);
+    border-left: 1px solid var(--border);
+    overflow-y: auto;
+    transform: translateX(100%);
+    transition: transform .2s ease;
+    z-index: 20;
+  }
+  #detail.open { transform: none; }
+  #timeline.detail-open { margin-right: 420px; }
+
+  .detail-header {
+    display: flex; align-items: center; gap: 8px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; background: var(--surface); z-index: 1;
+  }
+  .detail-header h2 { font-size: 12px; font-weight: 600; flex: 1; }
+  .close-btn {
+    background: none; border: none; color: var(--muted); cursor: pointer;
+    font-size: 16px; line-height: 1; padding: 2px 6px;
+  }
+  .close-btn:hover { color: var(--text); }
+
+  .detail-body { padding: 12px 16px; }
+
+  .detail-section { margin-bottom: 16px; }
+  .detail-section h3 {
+    font-size: 10px; letter-spacing: .08em; text-transform: uppercase;
+    color: var(--muted); margin-bottom: 8px;
+  }
+  .kv { display: grid; grid-template-columns: 110px 1fr; gap: 3px 8px; margin-bottom: 4px; }
+  .kv .k { color: var(--muted); font-size: 11px; }
+  .kv .v { color: var(--text); font-size: 11px; word-break: break-all; }
+
+  .code-block {
+    background: var(--surface2); border: 1px solid var(--border);
+    border-radius: 6px; padding: 10px; font-size: 11px;
+    white-space: pre-wrap; word-break: break-all;
+    max-height: 280px; overflow-y: auto; color: var(--text);
+  }
+
+  .empty { padding: 48px; text-align: center; color: var(--muted); font-size: 12px; }
+  .loading { padding: 24px; text-align: center; color: var(--muted); }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="dot" id="liveIndicator"></div>
+  <h1>recall / observability</h1>
+  <span class="spacer"></span>
+  <span id="headerTs" style="font-size:11px;color:var(--muted)"></span>
+</header>
+
+<div class="toolbar">
+  <button class="filter-btn active" data-type="all">All</button>
+  <button class="filter-btn" data-type="navigation">Navigation</button>
+  <button class="filter-btn" data-type="network">Network</button>
+  <button class="filter-btn" data-type="interaction">Interaction</button>
+  <button class="filter-btn" data-type="ax_snapshot">AX</button>
+  <button class="filter-btn" data-type="cookie_snapshot">Cookies</button>
+  <input type="search" id="search" placeholder="Filter URL / method / key…">
+  <button class="pause-btn" id="pauseBtn">⏸ Pause</button>
+</div>
+
+<div id="stats">
+  <div class="stat">Nav <span class="stat-val" id="sNav">0</span></div>
+  <div class="stat">Network <span class="stat-val" id="sNet">0</span></div>
+  <div class="stat">Interactions <span class="stat-val" id="sInt">0</span></div>
+  <div class="stat">AX <span class="stat-val" id="sAx">0</span></div>
+  <div class="stat">Cookies <span class="stat-val" id="sCk">0</span></div>
+  <div class="stat" id="dedupeStats" style="display:none">Deduped <span class="stat-val" id="sDed">0</span></div>
+</div>
+
+<div id="timeline"><div class="loading">Loading events…</div></div>
+
+<div id="detail">
+  <div class="detail-header">
+    <h2 id="detailTitle">Event detail</h2>
+    <button class="close-btn" id="closeDetail">✕</button>
+  </div>
+  <div class="detail-body" id="detailBody"></div>
+</div>
+
+<script>
+const BASE = '';
+let activeType = 'all';
+let paused = false;
+let searchQuery = '';
+let events = [];
+let selectedId = null;
+let pollTimer = null;
+
+// ── Fetch & Poll ───────────────────────────────────────────────────────────
+async function fetchEvents() {
+  const typeParam = activeType === 'all' ? '' : `&types=${activeType}`;
+  const r = await fetch(`${BASE}/api/events?limit=300${typeParam}`);
+  if (!r.ok) return;
+  const data = await r.json();
+  return data.events ?? [];
+}
+
+async function refresh() {
+  if (paused) return;
+  try {
+    const raw = await fetchEvents();
+    if (!raw) return;
+    events = raw;
+    renderTimeline();
+    updateStats();
+    document.getElementById('liveIndicator').classList.add('live');
+    document.getElementById('headerTs').textContent = new Date().toLocaleTimeString();
+  } catch {
+    document.getElementById('liveIndicator').classList.remove('live');
+  }
+}
+
+function startPolling() {
+  clearInterval(pollTimer);
+  pollTimer = setInterval(refresh, 2000);
+  refresh();
+}
+
+// ── Rendering ──────────────────────────────────────────────────────────────
+const kindLabel = {
+  navigation:     'NAV',
+  network:        'NET',
+  interaction:    'INT',
+  ax_snapshot:    'AX',
+  cookie_snapshot:'CK',
+};
+
+function fmtTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  if (isNaN(d)) return ts.slice(11, 19) ?? '';
+  return d.toLocaleTimeString('en-GB', { hour12: false });
+}
+
+function eventSummary(ev) {
+  switch (ev.kind) {
+    case 'navigation':
+      return { main: ev.url, meta: ev.navigation_type ?? '' };
+    case 'network': {
+      const status = ev.status_code ?? ev.status ?? '';
+      const cls = !status ? '' : status >= 400 ? 'status-err' : status >= 300 ? 'status-warn' : 'status-ok';
+      const dur = ev.duration_ms ? ` ${Math.round(ev.duration_ms)}ms` : '';
+      const size = ev.body_size_bytes ? ` ${fmtBytes(ev.body_size_bytes)}` : '';
+      return {
+        main: ev.url,
+        meta: `<span class="${cls}">${ev.method ?? ''} ${status}</span>${dur}${size}`,
+      };
+    }
+    case 'interaction': {
+      const el = ev.element_text || ev.element_name || ev.element_tag || '';
+      const detail = ev.key ? `key:${ev.key}` : el ? el.slice(0, 60) : '';
+      return { main: `${ev.type}  ${detail}`, meta: ev.element_path ?? '' };
+    }
+    case 'ax_snapshot':
+      return { main: `${ev.node_count ?? 0} nodes`, meta: ev.trigger ?? '' };
+    case 'cookie_snapshot':
+      return { main: `${ev.cookie_count ?? 0} cookies`, meta: ev.trigger ?? '' };
+    default:
+      return { main: JSON.stringify(ev), meta: '' };
+  }
+}
+
+function fmtBytes(n) {
+  if (n < 1024) return `${n}B`;
+  if (n < 1048576) return `${(n/1024).toFixed(1)}KB`;
+  return `${(n/1048576).toFixed(1)}MB`;
+}
+
+function matchesSearch(ev, q) {
+  if (!q) return true;
+  const low = q.toLowerCase();
+  const s = JSON.stringify(ev).toLowerCase();
+  return s.includes(low);
+}
+
+function renderTimeline() {
+  const tl = document.getElementById('timeline');
+  const q = searchQuery.toLowerCase();
+  const filtered = events.filter(ev => matchesSearch(ev, q));
+
+  if (!filtered.length) {
+    tl.innerHTML = `<div class="empty">No events${q ? ' matching "'+q+'"' : ''}</div>`;
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const ev of filtered) {
+    const { main, meta } = eventSummary(ev);
+    const row = document.createElement('div');
+    row.className = `event-row kind-${ev.kind}${ev.id === selectedId && ev.kind === selectedKind ? ' selected' : ''}`;
+    row.dataset.id = ev.id;
+    row.dataset.kind = ev.kind;
+    row.innerHTML = `
+      <span class="ev-time">${fmtTime(ev.ts)}</span>
+      <span class="ev-kind"><span class="badge"></span>${kindLabel[ev.kind] ?? ev.kind}</span>
+      <span class="ev-main" title="${ev.url ?? ''}">${main}</span>
+      <span class="ev-meta">${meta}</span>
+    `;
+    row.addEventListener('click', () => openDetail(ev.kind, ev.id));
+    frag.appendChild(row);
+  }
+  tl.innerHTML = '';
+  tl.appendChild(frag);
+}
+
+let selectedKind = null;
+
+function updateStats() {
+  const counts = { navigation: 0, network: 0, interaction: 0, ax_snapshot: 0, cookie_snapshot: 0 };
+  for (const ev of events) if (ev.kind in counts) counts[ev.kind]++;
+  document.getElementById('sNav').textContent = counts.navigation;
+  document.getElementById('sNet').textContent = counts.network;
+  document.getElementById('sInt').textContent = counts.interaction;
+  document.getElementById('sAx').textContent = counts.ax_snapshot;
+  document.getElementById('sCk').textContent = counts.cookie_snapshot;
+}
+
+// ── Detail panel ───────────────────────────────────────────────────────────
+async function openDetail(kind, id) {
+  selectedId = id;
+  selectedKind = kind;
+
+  // Highlight row
+  document.querySelectorAll('.event-row').forEach(r => r.classList.remove('selected'));
+  const row = document.querySelector(`.event-row[data-id="${id}"][data-kind="${kind}"]`);
+  if (row) row.classList.add('selected');
+
+  const panel = document.getElementById('detail');
+  const tl    = document.getElementById('timeline');
+  panel.classList.add('open');
+  tl.classList.add('detail-open');
+
+  document.getElementById('detailTitle').textContent = `${kindLabel[kind] ?? kind} #${id}`;
+  document.getElementById('detailBody').innerHTML = '<div class="loading">Loading…</div>';
+
+  try {
+    const r = await fetch(`${BASE}/api/event/${kind}/${id}`);
+    if (!r.ok) throw new Error(r.statusText);
+    const data = await r.json();
+    renderDetail(kind, data);
+  } catch (err) {
+    document.getElementById('detailBody').innerHTML = `<div class="empty">Error: ${err.message}</div>`;
+  }
+}
+
+function kv(k, v) {
+  if (v === null || v === undefined || v === '') return '';
+  return `<div class="kv"><span class="k">${k}</span><span class="v">${escHtml(String(v))}</span></div>`;
+}
+
+function escHtml(s) {
+  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function section(title, html) {
+  return `<div class="detail-section"><h3>${title}</h3>${html}</div>`;
+}
+
+function renderDetail(kind, data) {
+  let html = '';
+
+  if (kind === 'network') {
+    const req = data.request ?? {};
+    const resp = data.response ?? {};
+    html += section('Request',
+      kv('URL', req.url) +
+      kv('Method', req.method) +
+      kv('Resource', req.resource_type) +
+      kv('Initiator', req.initiator_type) +
+      kv('Started', req.started_at) +
+      kv('Completed', req.completed_at)
+    );
+    if (req.request_headers) {
+      let h = req.request_headers;
+      try { h = JSON.stringify(JSON.parse(h), null, 2); } catch {}
+      html += section('Request Headers', `<div class="code-block">${escHtml(h)}</div>`);
+    }
+    if (req.request_body) {
+      let b = req.request_body;
+      try { b = JSON.stringify(JSON.parse(b), null, 2); } catch {}
+      html += section('Request Body', `<div class="code-block">${escHtml(b)}</div>`);
+    }
+    if (resp) {
+      html += section('Response',
+        kv('Status', `${resp.status_code} ${resp.status_text ?? ''}`) +
+        kv('MIME', resp.mime_type) +
+        kv('Duration', resp.duration_ms != null ? `${resp.duration_ms.toFixed(1)}ms` : '') +
+        kv('TTFB', resp.ttfb_ms != null ? `${resp.ttfb_ms.toFixed(1)}ms` : '') +
+        kv('Body size', resp.body_size_bytes != null ? fmtBytes(resp.body_size_bytes) : '') +
+        kv('Truncated', resp.response_body_truncated ? 'yes' : '') +
+        kv('Captured', resp.capture_success ? 'yes' : 'no')
+      );
+      if (resp.response_headers) {
+        let h = resp.response_headers;
+        try { h = JSON.stringify(JSON.parse(h), null, 2); } catch {}
+        html += section('Response Headers', `<div class="code-block">${escHtml(h)}</div>`);
+      }
+      if (resp.response_body_json) {
+        let b = resp.response_body_json;
+        try { b = JSON.stringify(JSON.parse(b), null, 2); } catch {}
+        html += section('Response Body', `<div class="code-block">${escHtml(b)}</div>`);
+      } else if (resp.response_body) {
+        html += section('Response Body', `<div class="code-block">${escHtml(resp.response_body.slice(0,4000))}</div>`);
+      }
+    }
+  } else if (kind === 'interaction') {
+    const ev = data;
+    html += section('Interaction',
+      kv('Type', ev.type) +
+      kv('Timestamp', ev.timestamp) +
+      kv('Tag', ev.element_tag) +
+      kv('Role', ev.element_role) +
+      kv('Name', ev.element_name) +
+      kv('Text', ev.element_text) +
+      kv('Path', ev.element_path) +
+      kv('Href', ev.element_href) +
+      kv('Field label', ev.field_label) +
+      kv('Field type', ev.field_type) +
+      kv('Field value', ev.field_value) +
+      kv('Key', ev.key) +
+      kv('Modifiers', ev.modifiers) +
+      kv('X / Y', (ev.x != null && ev.y != null) ? `${ev.x}, ${ev.y}` : '')
+    );
+  } else if (kind === 'navigation') {
+    const ev = data;
+    html += section('Navigation',
+      kv('URL', ev.url) +
+      kv('Type', ev.navigation_type) +
+      kv('Domain', ev.domain) +
+      kv('Title', ev.title) +
+      kv('Started', ev.started_at) +
+      kv('Ended', ev.ended_at) +
+      kv('Referrer', ev.referrer_url)
+    );
+  } else if (kind === 'ax_snapshot') {
+    const ev = data;
+    html += section('AX Snapshot',
+      kv('Captured', ev.captured_at) +
+      kv('Trigger', ev.trigger) +
+      kv('Node count', ev.node_count) +
+      kv('Hash', ev.snapshot_hash)
+    );
+    if (ev.tree_text) {
+      html += section('Accessibility Tree', `<div class="code-block">${escHtml(ev.tree_text.slice(0,8000))}</div>`);
+    }
+  } else if (kind === 'cookie_snapshot') {
+    const snap = data.snapshot ?? {};
+    const cookies = data.cookies ?? [];
+    html += section('Snapshot',
+      kv('Captured', snap.captured_at) +
+      kv('Trigger', snap.trigger) +
+      kv('Count', snap.cookie_count)
+    );
+    if (cookies.length) {
+      const rows = cookies.map(c =>
+        `<div class="kv"><span class="k">${escHtml(c.domain ?? '')} ${escHtml(c.name ?? '')}</span><span class="v">${escHtml((c.value ?? '').slice(0,80))}</span></div>`
+      ).join('');
+      html += section('Cookies', rows);
+    } else {
+      html += section('Cookies', '<div style="color:var(--muted);font-size:11px">No cookies in this snapshot</div>');
+    }
+  } else {
+    html = `<div class="code-block">${escHtml(JSON.stringify(data, null, 2))}</div>`;
+  }
+
+  document.getElementById('detailBody').innerHTML = html;
+}
+
+// ── Toolbar wiring ─────────────────────────────────────────────────────────
+document.querySelectorAll('.filter-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    activeType = btn.dataset.type;
+    refresh();
+  });
+});
+
+document.getElementById('search').addEventListener('input', e => {
+  searchQuery = e.target.value;
+  renderTimeline();
+});
+
+document.getElementById('pauseBtn').addEventListener('click', () => {
+  paused = !paused;
+  const btn = document.getElementById('pauseBtn');
+  btn.textContent = paused ? '▶ Resume' : '⏸ Pause';
+  btn.classList.toggle('paused', paused);
+  if (!paused) refresh();
+});
+
+document.getElementById('closeDetail').addEventListener('click', () => {
+  document.getElementById('detail').classList.remove('open');
+  document.getElementById('timeline').classList.remove('detail-open');
+  document.querySelectorAll('.event-row').forEach(r => r.classList.remove('selected'));
+  selectedId = null;
+  selectedKind = null;
+});
+
+// Start
+startPolling();
+</script>
+</body>
+</html>

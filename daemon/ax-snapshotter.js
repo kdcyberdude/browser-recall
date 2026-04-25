@@ -1,6 +1,10 @@
 import { EventEmitter } from 'node:events';
 import crypto from 'node:crypto';
 import { insertAxSnapshot } from '../storage/writers/ax-snapshots.js';
+import { log } from './logger.js';
+import { metrics, M } from './metrics.js';
+
+const _log = log.child('ax-snapshotter');
 
 /**
  * Roles to suppress in the tree output (but still recurse their children).
@@ -268,6 +272,8 @@ export class AXSnapshotter extends EventEmitter {
       const now = Date.now();
       if (now - state.lastSnapshotAt < debounceMs) {
         this._debounceSkipCount++;
+        metrics.increment(M.AX_SNAPSHOT_DEBOUNCED);
+        _log.debug('ax-snapshot-debounced', { sessionId });
         return;
       }
       this._captureSnapshot(sessionId, trigger).catch((err) => {
@@ -284,6 +290,8 @@ export class AXSnapshotter extends EventEmitter {
         const now = Date.now();
         if (now - state.lastSnapshotAt < debounceMs) {
           this._debounceSkipCount++;
+          metrics.increment(M.AX_SNAPSHOT_DEBOUNCED);
+          _log.debug('ax-snapshot-debounced', { sessionId });
           return;
         }
         this._captureSnapshot(sessionId, trigger).catch((err) => {
@@ -325,13 +333,14 @@ export class AXSnapshotter extends EventEmitter {
 
       // Skip if identical to previous snapshot
       if (hash === state.lastSnapshotHash) {
+        metrics.increment(M.AX_SNAPSHOT_DEDUPED);
         return null;
       }
 
       // Record snapshot timing before DB write (to block rapid re-snapshots)
       state.lastSnapshotAt = Date.now();
       state.lastSnapshotHash = hash;
-
+      const snapshotStartMs = Date.now();
       // Look up active page visit
       const pageVisitId = navigationTracker
         ? navigationTracker.getActivePageVisitId(sessionId, null, null)
@@ -349,6 +358,10 @@ export class AXSnapshotter extends EventEmitter {
       });
 
       this._snapshotCount++;
+      metrics.increment(M.AX_SNAPSHOT_TAKEN);
+      metrics.timing(M.AX_SNAPSHOT_DURATION, Date.now() - snapshotStartMs);
+      metrics.timing(M.AX_NODE_COUNT, nodes.length);
+      _log.debug('ax-snapshot-taken', { sessionId, trigger, nodeCount: nodes.length });
 
       this.emit('snapshot-captured', {
         sessionId,
@@ -368,7 +381,19 @@ export class AXSnapshotter extends EventEmitter {
 
       return Number(rowId);
     } catch (err) {
-      console.error('[ax-snapshotter] failed to capture AX tree:', err.message);
+      metrics.increment(M.AX_SNAPSHOT_FAILED);
+      const msg = err.message ?? String(err);
+      // Tab closed or CDP session torn down before our debounced snapshot — expected race.
+      const staleSession =
+        /session with given id not found|no target with given id|target closed|invalid session id/i.test(
+          msg
+        );
+      if (staleSession) {
+        _log.debug('ax-snapshot-skipped-stale-session', { sessionId, trigger, error: msg });
+        return null;
+      }
+      _log.warn('ax-snapshot-failed', { sessionId, trigger, error: msg });
+      console.error('[ax-snapshotter] failed to capture AX tree:', msg);
       return null;
     }
   }

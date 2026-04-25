@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import {
   insertNetworkRequest,
@@ -10,6 +11,10 @@ import {
   updateWebSocketSessionClose,
   insertWebSocketMessage,
 } from '../storage/writers/websockets.js';
+import { log } from './logger.js';
+import { metrics, M } from './metrics.js';
+
+const _log = log.child('network-inspector');
 
 /**
  * Resource types that should be captured.
@@ -35,13 +40,28 @@ const EXCLUDED_PATH_PREFIXES = [
 ];
 
 /**
+ * Default tracker/analytics URL substrings to exclude.
+ * These can be overridden or extended via config.capture.excludeTrackerPatterns.
+ */
+const DEFAULT_TRACKER_PATTERNS = [
+  'analytics', 'telemetry', 'tracking', 'beacon',
+  'pixel', 'gtag', 'collect', 'ping', 'heartbeat',
+  'metrics', 'rum', 'sentry', 'datadog', 'newrelic',
+  'hotjar', 'mixpanel', 'segment', 'amplitude',
+];
+
+/**
  * Returns true if the request should be captured, false if it should be filtered.
+ *
+ * Accepts an optional config object to support runtime-configured patterns
+ * (capture.excludeUrlPatterns, capture.excludeTrackerPatterns).
  *
  * @param {string} resourceType  CDP resourceType (e.g. 'XHR', 'Script')
  * @param {string} url
+ * @param {object} [captureConfig]  config.capture section
  * @returns {boolean}
  */
-export function shouldCapture(resourceType, url) {
+export function shouldCapture(resourceType, url, captureConfig) {
   // Must be an included resource type
   if (!INCLUDED_RESOURCE_TYPES.has(resourceType)) return false;
 
@@ -53,19 +73,44 @@ export function shouldCapture(resourceType, url) {
 
   // Exclude by file extension (check path portion only)
   let pathname = url;
+  let hostname = '';
   try {
-    pathname = new URL(url).pathname;
+    const parsed = new URL(url);
+    pathname = parsed.pathname;
+    hostname = parsed.hostname;
   } catch {
     // Not a valid URL — use as-is for extension check
   }
-  const lower = pathname.toLowerCase();
+  const lowerPath = pathname.toLowerCase();
+  const lowerUrl = url.toLowerCase();
+
   for (const ext of EXCLUDED_EXTENSIONS) {
-    if (lower.endsWith(ext)) return false;
+    if (lowerPath.endsWith(ext)) return false;
   }
 
   // Exclude common static asset path prefixes
   for (const prefix of EXCLUDED_PATH_PREFIXES) {
-    if (lower.startsWith(prefix)) return false;
+    if (lowerPath.startsWith(prefix)) return false;
+  }
+
+  // Config-driven domain exclusions
+  const excludeDomains = captureConfig?.excludeDomains ?? [];
+  if (excludeDomains.length > 0 && hostname) {
+    for (const domain of excludeDomains) {
+      if (hostname === domain || hostname.endsWith(`.${domain}`)) return false;
+    }
+  }
+
+  // Config-driven URL pattern exclusions (substring match on full URL)
+  const excludeUrlPatterns = captureConfig?.excludeUrlPatterns ?? [];
+  for (const pattern of excludeUrlPatterns) {
+    if (lowerUrl.includes(pattern.toLowerCase())) return false;
+  }
+
+  // Tracker/analytics pattern exclusions
+  const trackerPatterns = captureConfig?.excludeTrackerPatterns ?? DEFAULT_TRACKER_PATTERNS;
+  for (const pattern of trackerPatterns) {
+    if (lowerUrl.includes(pattern.toLowerCase())) return false;
   }
 
   return true;
@@ -84,6 +129,92 @@ function tryJsonStringify(s) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Intelligent truncation of response bodies.
+ *
+ * - JSON: parse → prune deep arrays and long strings → re-serialize.
+ *   Produces valid JSON that the LLM can parse, not a mid-object slice.
+ * - HTML: strip <script>, <style>, <svg>, <img> noise before size check.
+ *   Preserves text nodes and ARIA attributes that carry AI value.
+ * - Other: raw slice with [TRUNCATED] marker.
+ *
+ * @param {string} raw
+ * @param {string} mime  lowercase mime type string
+ * @param {{ maxBytes: number, maxJsonDepth: number, maxJsonArrayItems: number, stripHtmlNoise: boolean }} opts
+ * @returns {{ body: string, truncated: boolean }}
+ */
+function _intelligentTruncate(raw, mime, opts) {
+  const { maxBytes, maxJsonDepth, maxJsonArrayItems, stripHtmlNoise } = opts;
+
+  if (!raw || raw.length === 0) return { body: raw, truncated: false };
+
+  // ── JSON ──────────────────────────────────────────────────────────────────
+  if (mime.includes('json')) {
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { /* fall through to raw slice */ }
+    if (parsed !== undefined) {
+      const pruned = _pruneJson(parsed, maxJsonDepth, maxJsonArrayItems, 0);
+      const out = JSON.stringify(pruned);
+      const truncated = out.length < raw.length || raw.length > maxBytes;
+      return { body: out.length > maxBytes ? out.slice(0, maxBytes) + '…' : out, truncated };
+    }
+    // Unparseable JSON — raw slice (no suffix; suffix would break byte budgets)
+    if (raw.length > maxBytes) {
+      return { body: raw.slice(0, maxBytes), truncated: true };
+    }
+    return { body: raw, truncated: false };
+  }
+
+  // ── HTML ──────────────────────────────────────────────────────────────────
+  if (mime.includes('html') && stripHtmlNoise) {
+    // Remove noise tags and their content
+    let cleaned = raw
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+      .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, '[svg]')
+      .replace(/<img\b[^>]*/gi, '<img')
+      .replace(/\s{3,}/g, '  ');
+
+    if (cleaned.length > maxBytes) {
+      return { body: cleaned.slice(0, maxBytes) + ' [HTML_TRUNCATED]', truncated: true };
+    }
+    return { body: cleaned, truncated: cleaned.length < raw.length };
+  }
+
+  // ── Default raw slice ─────────────────────────────────────────────────────
+  if (raw.length > maxBytes) {
+    return { body: raw.slice(0, maxBytes) + ' [TRUNCATED]', truncated: true };
+  }
+  return { body: raw, truncated: false };
+}
+
+/**
+ * Recursively prune a JSON value to stay within depth and array-item limits.
+ *
+ * @param {*} val
+ * @param {number} maxDepth
+ * @param {number} maxItems
+ * @param {number} depth
+ * @returns {*}
+ */
+function _pruneJson(val, maxDepth, maxItems, depth) {
+  if (val === null || typeof val !== 'object') return val;
+  if (depth >= maxDepth) {
+    if (Array.isArray(val)) return val.length > 0 ? ['…'] : [];
+    return '…';
+  }
+  if (Array.isArray(val)) {
+    const items = val.slice(0, maxItems).map((v) => _pruneJson(v, maxDepth, maxItems, depth + 1));
+    if (val.length > maxItems) items.push(`… (${val.length - maxItems} more)`);
+    return items;
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(val)) {
+    out[k] = _pruneJson(v, maxDepth, maxItems, depth + 1);
+  }
+  return out;
 }
 
 /**
@@ -158,6 +289,53 @@ export class NetworkInspector extends EventEmitter {
     this._recentCdpUrls = [];
 
     this._jsFallbackRequestCount = 0;
+
+    /**
+     * Three-tier semantic TTL dedup windows (ms). Set a tier to 0 to disable.
+     * - API tier: XHR/Fetch (JSON APIs, polling endpoints)
+     * - static tier: Script/Stylesheet
+     * - doc tier: Document navigations
+     * Legacy dedupeIdenticalNetworkMs is used as fallback for API tier.
+     */
+    const cap = this.config?.capture ?? {};
+    this._dedupeApiMs    = Number(cap.dedupeApiMs    ?? cap.dedupeIdenticalNetworkMs ?? 0) || 0;
+    this._dedupeStaticMs = Number(cap.dedupeStaticMs ?? 600000) || 0;
+    this._dedupeDocMs    = Number(cap.dedupeDocMs    ?? 60000)  || 0;
+
+    /**
+     * Dedup cache: Map from stable digest → { until: number }
+     * Replaced the old array — Map gives O(1) lookup.
+     * @type {Map<string, { until: number }>}
+     */
+    this._identicalNetworkDedupe = new Map();
+    this._identicalNetworkDedupeSkipped = 0;
+
+    // Keep legacy accessor for health-server compatibility
+    this._dedupeIdenticalMs = this._dedupeApiMs;
+
+    /**
+     * Per browser_session_id: promise chain so Network.getResponseBody runs serially
+     * on the shared browser CDP socket (reduces timeouts under many parallel tabs).
+     * @type {Map<number, Promise<unknown>>}
+     */
+    this._bodyFetchChains = new Map();
+  }
+
+  /**
+   * Fetch response body via CDP, one in-flight getResponseBody per browser session at a time.
+   *
+   * @param {object} pending
+   * @param {Function} cdpSend
+   * @returns {Promise<object>}
+   */
+  async _cdpGetResponseBody(pending, cdpSend) {
+    const bid = Number(pending.browserSessionId);
+    const prev = this._bodyFetchChains.get(bid) ?? Promise.resolve();
+    const timeoutMs = Number(this.config?.capture?.getResponseBodyTimeoutMs ?? 30_000) || 30_000;
+    const task = () => cdpSend('Network.getResponseBody', { requestId: pending.cdpRequestId }, timeoutMs);
+    const done = prev.then(task, task);
+    this._bodyFetchChains.set(bid, done.catch(() => {}));
+    return done;
   }
 
   /**
@@ -193,7 +371,7 @@ export class NetworkInspector extends EventEmitter {
    *   sessionId: string,
    *   browserSessionId: number,
    *   targetSessionDbId: number|bigint|null,
-   *   cdpSend: (method: string, params: object) => Promise<object>,
+   *   cdpSend: (method: string, params: object, timeoutMs?: number) => Promise<object>,
    *   browserName?: string
    * }} opts
    */
@@ -251,8 +429,77 @@ export class NetworkInspector extends EventEmitter {
   get wsSessionCount() { return this._wsSessionCount; }
   get wsMessageCount() { return this._wsMessageCount; }
   get jsFallbackRequestCount() { return this._jsFallbackRequestCount; }
+  /** @returns {number} rows skipped as identical duplicates */
+  get identicalNetworkDedupeSkipped() { return this._identicalNetworkDedupeSkipped; }
 
   // ── Internal event routing ─────────────────────────────────────────────────
+
+  /**
+   * Three-tier semantic TTL dedup.
+   *
+   * Returns true when this capture is redundant and should be dropped.
+   *
+   * Tier assignment:
+   *   XHR / Fetch → dedupeApiMs (default 30 s)
+   *   Script / Stylesheet → dedupeStaticMs (default 10 min)
+   *   Document → dedupeDocMs (default 60 s)
+   *   Other included types → dedupeApiMs
+   *
+   * The stable digest intentionally excludes volatile headers (Date, Set-Cookie,
+   * X-Request-Id, etc.) so that repeated polling to the same endpoint with the
+   * same response body matches even when those headers rotate.
+   *
+   * @param {object} pending
+   * @param {string|null} bodyString  response body after truncation rules applied
+   * @returns {boolean}
+   */
+  _shouldSkipIdenticalNetworkCapture(pending, bodyString) {
+    const rt = (pending.resourceType ?? '').toUpperCase();
+
+    let windowMs;
+    if (rt === 'SCRIPT' || rt === 'STYLESHEET') {
+      windowMs = this._dedupeStaticMs;
+    } else if (rt === 'DOCUMENT') {
+      windowMs = this._dedupeDocMs;
+    } else {
+      windowMs = this._dedupeApiMs;
+    }
+
+    if (!windowMs || windowMs <= 0) return false;
+
+    const now = Date.now();
+
+    // Prune expired entries periodically (every ~50 checks)
+    if (this._identicalNetworkDedupe.size > 0 && Math.random() < 0.02) {
+      for (const [key, entry] of this._identicalNetworkDedupe) {
+        if (entry.until <= now) this._identicalNetworkDedupe.delete(key);
+      }
+    }
+
+    // Stable digest: exclude volatile headers; include content hash of body
+    const h = createHash('sha256');
+    h.update(String(pending.targetSessionDbId ?? ''));
+    h.update('\n');
+    h.update(pending.url ?? '');
+    h.update('\n');
+    h.update(String(pending.method ?? '').toUpperCase());
+    h.update('\n');
+    h.update(String(pending.status ?? ''));
+    h.update('\n');
+    h.update(pending.postData ?? '');
+    h.update('\n');
+    h.update(pending.resourceType ?? '');
+    h.update('\n');
+    h.update(bodyString ?? '');
+
+    const digest = h.digest('hex');
+
+    const existing = this._identicalNetworkDedupe.get(digest);
+    if (existing && existing.until > now) return true;
+
+    this._identicalNetworkDedupe.set(digest, { until: now + windowMs });
+    return false;
+  }
 
   /**
    * @param {string} sessionId
@@ -330,8 +577,9 @@ export class NetworkInspector extends EventEmitter {
 
     const url = request?.url ?? '';
 
-    if (!shouldCapture(resourceType, url)) {
+    if (!shouldCapture(resourceType, url, this.config?.capture)) {
       this._filteredCount++;
+      metrics.increment(M.NETWORK_REQUEST_FILTERED);
       return;
     }
 
@@ -372,6 +620,13 @@ export class NetworkInspector extends EventEmitter {
     this._recentCdpUrls = this._recentCdpUrls.filter((e) => e.insertedAt > cutoff);
 
     this._requestCount++;
+    metrics.increment(M.NETWORK_REQUEST_TOTAL);
+    const rtUpper = (resourceType ?? '').toUpperCase();
+    if (rtUpper === 'XHR') metrics.increment(M.NETWORK_REQUEST_XHR);
+    else if (rtUpper === 'FETCH') metrics.increment(M.NETWORK_REQUEST_FETCH);
+    else if (rtUpper === 'DOCUMENT') metrics.increment(M.NETWORK_REQUEST_DOCUMENT);
+    else if (rtUpper === 'WEBSOCKET') metrics.increment(M.NETWORK_REQUEST_WEBSOCKET);
+    _log.debug('request-captured', { url, method: request?.method, resourceType });
   }
 
   /**
@@ -419,6 +674,7 @@ export class NetworkInspector extends EventEmitter {
 
     // Persist to DB asynchronously — never block the event loop
     this._persistRequest(pending, cdpSend, finishedTimestamp, encodedDataLength).catch((err) => {
+      metrics.increment(M.NETWORK_ERROR);
       console.error(`[net-inspector] unexpected error persisting request ${cdpRequestId}:`, err.message);
     });
   }
@@ -440,10 +696,10 @@ export class NetworkInspector extends EventEmitter {
 
     this._pending.delete(key);
 
-    const startedAt = pending.timestamp
+    const startedAt = pending.timestamp && pending.timestamp > 1_000_000
       ? new Date(pending.timestamp * 1000).toISOString()
       : new Date().toISOString();
-    const completedAt = failedTimestamp
+    const completedAt = failedTimestamp && failedTimestamp > 1_000_000
       ? new Date(failedTimestamp * 1000).toISOString()
       : new Date().toISOString();
 
@@ -475,6 +731,7 @@ export class NetworkInspector extends EventEmitter {
         this._correlationEngine.onNetworkRequest(req);
       }
     } catch (err) {
+      metrics.increment(M.NETWORK_ERROR);
       console.error(`[net-inspector] DB error on loadingFailed for ${cdpRequestId}:`, err.message);
     }
   }
@@ -528,6 +785,7 @@ export class NetworkInspector extends EventEmitter {
 
     this._wsSessions.set(`${sessionId}:${requestId}`, { dbRowId });
     this._wsSessionCount++;
+    metrics.increment(M.WS_SESSION_OPENED);
     this.emit('ws-session-opened', { sessionId, requestId, dbRowId, url });
   }
 
@@ -550,6 +808,7 @@ export class NetworkInspector extends EventEmitter {
 
     if (payload != null && payload.length > maxPayload) {
       payload = payload.slice(0, maxPayload) + `[TRUNCATED: original size ${payloadSize}]`;
+      metrics.increment(M.WS_MSG_TRUNCATED);
     }
 
     const capturedAt = timestamp
@@ -566,6 +825,8 @@ export class NetworkInspector extends EventEmitter {
         captured_at: capturedAt,
       });
       this._wsMessageCount++;
+      if (direction === 'sent') metrics.increment(M.WS_MSG_SENT);
+      else metrics.increment(M.WS_MSG_RECEIVED);
     } catch (err) {
       console.warn(`[net-inspector] DB error inserting websocket_message for ${requestId}:`, err.message);
     }
@@ -594,6 +855,7 @@ export class NetworkInspector extends EventEmitter {
     }
 
     this._wsSessions.delete(wsKey);
+    metrics.increment(M.WS_SESSION_CLOSED);
     this.emit('ws-session-closed', { sessionId, requestId, dbRowId: wsEntry.dbRowId });
   }
 
@@ -679,10 +941,10 @@ export class NetworkInspector extends EventEmitter {
   async _persistRequest(pending, cdpSend, finishedTimestamp, encodedDataLength) {
     const maxBodySize = this.config?.capture?.maxBodySizeBytes ?? 524288;
 
-    const startedAt = pending.timestamp
+    const startedAt = pending.timestamp && pending.timestamp > 1_000_000
       ? new Date(pending.timestamp * 1000).toISOString()
       : new Date().toISOString();
-    const completedAt = finishedTimestamp
+    const completedAt = finishedTimestamp && finishedTimestamp > 1_000_000
       ? new Date(finishedTimestamp * 1000).toISOString()
       : new Date().toISOString();
 
@@ -699,7 +961,65 @@ export class NetworkInspector extends EventEmitter {
       }
     }
 
-    // Persist the request row first
+    // Retrieve body before inserting rows so we can skip truly identical captures
+    let bodyString = null;
+    let bodyJson = null;
+    let truncated = false;
+    let captureSuccess = true;
+    let captureError = null;
+
+    try {
+      const bodyResult = await this._cdpGetResponseBody(pending, cdpSend);
+
+      let raw = bodyResult.body ?? '';
+
+      if (bodyResult.base64Encoded) {
+        raw = Buffer.from(raw, 'base64').toString('utf8');
+      }
+
+      const mime = (pending.mimeType ?? '').toLowerCase();
+      const useIntelligent = this.config?.capture?.intelligentTruncation !== false;
+
+      if (useIntelligent) {
+        const result = _intelligentTruncate(raw, mime, {
+          maxBytes:         maxBodySize,
+          maxJsonDepth:     this.config?.capture?.maxJsonDepth     ?? 6,
+          maxJsonArrayItems: this.config?.capture?.maxJsonArrayItems ?? 50,
+          stripHtmlNoise:   this.config?.capture?.stripHtmlNoise   !== false,
+        });
+        bodyString = result.body;
+        truncated  = result.truncated;
+      } else {
+        if (raw.length > maxBodySize) {
+          raw = raw.slice(0, maxBodySize);
+          truncated = true;
+        }
+        bodyString = raw;
+      }
+
+      if (mime.includes('json') || mime.includes('application/')) {
+        try {
+          JSON.parse(bodyString);
+          bodyJson = bodyString;
+        } catch {
+          // Not JSON
+        }
+      }
+    } catch (err) {
+      captureSuccess = false;
+      captureError = err.message ?? String(err);
+      _log.warn('response-body-failed', { requestId: pending.cdpRequestId, error: captureError });
+    }
+
+    if (this._shouldSkipIdenticalNetworkCapture(pending, bodyString)) {
+      this._requestCount--;
+      metrics.increment(M.NETWORK_REQUEST_TOTAL, -1);
+      this._identicalNetworkDedupeSkipped++;
+      metrics.increment(M.NETWORK_CAPTURE_DEDUPED_IDENTICAL);
+      _log.debug('network-capture-deduped', { url: pending.url, requestId: pending.cdpRequestId });
+      return;
+    }
+
     let networkRequestId;
     try {
       networkRequestId = insertNetworkRequest(this.db, {
@@ -726,49 +1046,16 @@ export class NetworkInspector extends EventEmitter {
       return;
     }
 
-    // Attempt body retrieval
-    let bodyString = null;
-    let bodyJson = null;
-    let truncated = false;
-    let captureSuccess = true;
-    let captureError = null;
-
-    try {
-      const bodyResult = await cdpSend('Network.getResponseBody', { requestId: pending.cdpRequestId });
-
-      let raw = bodyResult.body ?? '';
-
-      if (bodyResult.base64Encoded) {
-        raw = Buffer.from(raw, 'base64').toString('utf8');
-      }
-
-      // Truncate if over limit
-      if (raw.length > maxBodySize) {
-        raw = raw.slice(0, maxBodySize);
-        truncated = true;
-      }
-
-      bodyString = raw;
-
-      // Try to parse JSON body
-      const mime = (pending.mimeType ?? '').toLowerCase();
-      if (mime.includes('json') || mime.includes('application/')) {
-        try {
-          JSON.parse(raw);
-          bodyJson = raw; // Store original JSON string
-        } catch {
-          // Not JSON
-        }
-      }
-
+    if (captureSuccess) {
       this._bodySuccessCount++;
-    } catch (err) {
-      captureSuccess = false;
-      captureError = err.message ?? String(err);
+      metrics.increment(M.NETWORK_BODY_SUCCESS);
+      if (truncated) metrics.increment(M.NETWORK_BODY_TRUNCATED);
+      if (encodedDataLength) metrics.timing(M.NETWORK_BODY_SIZE, encodedDataLength);
+    } else {
       this._bodyFailureCount++;
+      metrics.increment(M.NETWORK_BODY_FAILURE);
     }
 
-    // Persist response row
     try {
       const networkResponseId = insertNetworkResponse(this.db, {
         network_request_id: networkRequestId,
@@ -786,9 +1073,11 @@ export class NetworkInspector extends EventEmitter {
         capture_success: captureSuccess ? 1 : 0,
       });
       this._responseCount++;
+      metrics.increment(M.NETWORK_RESPONSE_TOTAL);
+      if (durationMs != null) metrics.timing(M.NETWORK_DURATION, durationMs);
+      _log.debug('response-body-success', { requestId: pending.cdpRequestId, size: encodedDataLength ?? (bodyString ? bodyString.length : 0) });
       this.emit('request-captured', { sessionId: pending.sessionId, networkRequestId });
       this.emit('response-captured', { sessionId: pending.sessionId, networkRequestId, networkResponseId });
-      // Phase 6: notify correlation engine
       if (this._correlationEngine) {
         const req = { id: networkRequestId, target_session_id: pending.targetSessionDbId, started_at: startedAt, completed_at: completedAt, resource_type: pending.resourceType, frame_id: pending.frameId };
         this._correlationEngine.onNetworkRequest(req);

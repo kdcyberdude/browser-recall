@@ -4,9 +4,103 @@ import {
   updateTargetSessionDetach,
   getActiveTargetSessions,
 } from '../storage/writers/target-sessions.js';
+import {
+  shouldEnableCdpDomains,
+  shouldSendAutoAttach,
+  shouldAttachToTargets,
+  shouldUseEventDrivenAttach,
+} from './bisect-capture.js';
 
 const CDP_SEND_TIMEOUT_MS = 10_000;
 const RELEVANT_TARGET_TYPES = new Set(['page', 'iframe']);
+
+/**
+ * Immediately-invoked expression injected via Runtime.evaluate into every
+ * already-running page document when the daemon attaches.
+ *
+ * Targets the exact detection methods used by disable-devtool v0.3.x:
+ *   - Detector 3 (DateToString) / Detector 4 (FuncToString):
+ *       Pass a Date/Function with a counting toString() to console.log.
+ *       When Runtime.enable is active, CDP evaluates toString() a second
+ *       time when processing consoleAPICalled events — pushing the counter
+ *       to ≥2 and triggering the alert. Fix: pre-convert suspicious objects
+ *       to strings inside console.log/table before CDP sees them.
+ *   - Detector 1 (DefineId): Creates a div whose `id` getter calls
+ *       onDevToolOpen, then passes it to console.log. Covered by the same
+ *       console.log wrapper (the getter never fires a second time).
+ *   - Detector 2 (Size): Checks outerWidth/outerHeight vs inner dimensions.
+ *       Fix: spoof both to match innerWidth/innerHeight.
+ */
+const _DEVTOOL_DETECTION_COUNTERMEASURE = `(function() {
+  try {
+    if (window.__recallCountermeasureApplied) return;
+    window.__recallCountermeasureApplied = true;
+
+    // Layer A: Pre-stub DisableDevtool as non-writable so the script's own
+    // IIFE assignment (globalThis.DisableDevtool = t()) silently fails.
+    var stub = function() { return { success: false, reason: 'blocked' }; };
+    stub.isRunning = false; stub.isSuspend = true; stub.version = '0.0.0';
+    try {
+      Object.defineProperty(window, 'DisableDevtool', {
+        value: stub, writable: false, configurable: false, enumerable: true,
+      });
+    } catch(e) {}
+
+    // Layer B: Spoof window dimensions (Size detector)
+    Object.defineProperty(window, 'outerWidth',  { get: function(){ return window.innerWidth;  }, configurable: true });
+    Object.defineProperty(window, 'outerHeight', { get: function(){ return window.innerHeight; }, configurable: true });
+
+    // Layer C: Wrap console.log/table to prevent toString-based detection.
+    // DateToString + FuncToString detectors pass objects with counting toString()
+    // to console.log; Runtime.enable causes CDP to call toString() a second time.
+    function _sanitize(args) {
+      var out = [], a, ts;
+      for (var i = 0; i < args.length; i++) {
+        a = args[i];
+        if (a === null || (typeof a !== 'object' && typeof a !== 'function')) { out.push(a); continue; }
+        try {
+          ts = a.toString;
+          if (typeof ts === 'function' &&
+              ts !== Object.prototype.toString &&
+              ts !== Function.prototype.toString &&
+              ts !== Date.prototype.toString) { out.push(String(a)); continue; }
+        } catch(e) {}
+        out.push(a);
+      }
+      return out;
+    }
+    var _origLog = console.log, _origTable = console.table;
+    console.log = function() {
+      var args = Array.prototype.slice.call(arguments);
+      if (args.length > 0 && typeof args[0] === 'string' &&
+          (args[0].indexOf('__RECALL__') === 0 || args[0].indexOf('__RECALL_NETWORK__') === 0)) {
+        return _origLog.apply(console, args);
+      }
+      return _origLog.apply(console, _sanitize(args));
+    };
+    if (_origTable) {
+      console.table = function() {
+        return _origTable.apply(console, _sanitize(Array.prototype.slice.call(arguments)));
+      };
+    }
+
+    // Layer D: Kill the detection setInterval loop by source-matching the callback.
+    var _origSetInterval = window.setInterval;
+    window.setInterval = function(fn, delay) {
+      try {
+        var src = (typeof fn === 'function') ? fn.toString() : '';
+        if (src.indexOf('isSuspend') !== -1 ||
+            src.indexOf('onDevToolOpen') !== -1 ||
+            src.indexOf('DetectorType') !== -1 ||
+            src.indexOf('clearIntervalWhenDevOpenTrigger') !== -1) {
+          return _origSetInterval(function(){}, 9999999);
+        }
+      } catch(e) {}
+      return _origSetInterval.apply(this, arguments);
+    };
+
+  } catch(e) {}
+})();`;
 
 /**
  * Lightweight CDP client bound to a single WebSocket connection.
@@ -147,6 +241,7 @@ export class TargetSessionManager extends EventEmitter {
     // Tear down any previous state for this browser name (safety)
     this._teardownBrowser(browserName, 'reconnect');
 
+    const bisect = this.config?.capture?.bisectCapture ?? 'full';
     const cdp = new CdpClient(ws);
     /** @type {Map<string, SessionEntry>} cdpSessionId → entry */
     const sessions = new Map();
@@ -164,33 +259,58 @@ export class TargetSessionManager extends EventEmitter {
       this._teardownBrowser(browserName, 'ws-closed');
     });
 
-    // Enable auto-attach and target discovery
-    try {
-      await cdp.send('Target.setAutoAttach', {
-        autoAttach: true,
-        waitForDebuggerOnStart: false,
-        flatten: true,
-      });
-      await cdp.send('Target.setDiscoverTargets', { discover: true });
-    } catch (err) {
-      console.error(
-        `[tsm] [${browserName}] failed to enable auto-attach/discover:`,
-        err.message
-      );
-      // Continue — we can still work with events as they come in
+    // websocket-only: just hold the connection, send nothing.
+    if (!shouldSendAutoAttach(bisect) && !shouldAttachToTargets(bisect) && !shouldUseEventDrivenAttach(bisect)) {
+      console.log(`[tsm] [${browserName}] bisect=${bisect} — WebSocket held, no CDP commands sent`);
+      return;
     }
 
-    // Enumerate and attach to existing targets
-    try {
-      const { targetInfos } = await cdp.send('Target.getTargets', {});
-      for (const info of targetInfos ?? []) {
-        targets.set(info.targetId, info);
-        if (RELEVANT_TARGET_TYPES.has(info.type)) {
-          await this._attachToTarget(browserName, info.targetId);
-        }
+    // full mode: use setDiscoverTargets so we get targetCreated events and can
+    // attach to new JS-opened tabs AFTER they are already live. This avoids
+    // the setAutoAttach race that causes new tabs to pause waiting for the debugger.
+    if (shouldUseEventDrivenAttach(bisect)) {
+      try {
+        await cdp.send('Target.setDiscoverTargets', { discover: true });
+      } catch (err) {
+        console.error(
+          `[tsm] [${browserName}] failed to enable target discovery:`,
+          err.message
+        );
       }
-    } catch (err) {
-      console.error(`[tsm] [${browserName}] failed to enumerate targets:`, err.message);
+    }
+
+    // Bisect modes (connect-only / domains-only): use the old setAutoAttach path.
+    // This is intentionally kept for reproducing the root cause during bisect runs.
+    if (shouldSendAutoAttach(bisect)) {
+      try {
+        await cdp.send('Target.setAutoAttach', {
+          autoAttach: true,
+          waitForDebuggerOnStart: false,
+          flatten: true,
+        });
+        await cdp.send('Target.setDiscoverTargets', { discover: true });
+      } catch (err) {
+        console.error(
+          `[tsm] [${browserName}] failed to enable auto-attach/discover:`,
+          err.message
+        );
+        // Continue — we can still work with events as they come in
+      }
+    }
+
+    // Enumerate and attach to existing targets (all modes except websocket-only)
+    if (shouldAttachToTargets(bisect)) {
+      try {
+        const { targetInfos } = await cdp.send('Target.getTargets', {});
+        for (const info of targetInfos ?? []) {
+          targets.set(info.targetId, info);
+          if (RELEVANT_TARGET_TYPES.has(info.type)) {
+            await this._attachToTarget(browserName, info.targetId);
+          }
+        }
+      } catch (err) {
+        console.error(`[tsm] [${browserName}] failed to enumerate targets:`, err.message);
+      }
     }
   }
 
@@ -265,6 +385,8 @@ export class TargetSessionManager extends EventEmitter {
   async _enableDomainsForSession(browserName, sessionId) {
     const state = this._browsers.get(browserName);
     if (!state) return;
+    const bisect = this.config?.capture?.bisectCapture ?? 'full';
+    if (!shouldEnableCdpDomains(bisect)) return;
     const cmds = ['Page.enable', 'Network.enable', 'Runtime.enable'];
     for (const method of cmds) {
       try {
@@ -275,6 +397,31 @@ export class TargetSessionManager extends EventEmitter {
           err.message
         );
       }
+    }
+
+    // ── Block devtools-detection scripts at the network layer ────────────────
+    // Prevents scripts like disable-devtool from downloading on any navigation
+    // that happens while this session is attached.
+    try {
+      await state.cdp.send('Network.setBlockedURLs', {
+        urls: ['*disable-devtool*', '*devtools-detect*', '*anti-devtools*'],
+      }, sessionId);
+    } catch {
+      // Non-fatal — some Chrome builds may not support this command
+    }
+
+    // ── Immediately neutralize already-running detection in the current doc ──
+    // Page.addScriptToEvaluateOnNewDocument only applies to FUTURE navigations.
+    // If disable-devtool is already loaded and its setInterval is ticking, we
+    // must patch console.log right now via Runtime.evaluate so the toString()
+    // counter never reaches the threshold that triggers the video-hide action.
+    try {
+      await state.cdp.send('Runtime.evaluate', {
+        expression: _DEVTOOL_DETECTION_COUNTERMEASURE,
+        silent: true,
+      }, sessionId);
+    } catch {
+      // Non-fatal
     }
   }
 
@@ -297,10 +444,20 @@ export class TargetSessionManager extends EventEmitter {
         break;
       case 'Target.targetCreated':
         if (params?.targetInfo) {
-          state.targets.set(params.targetInfo.targetId, params.targetInfo);
+          const info = params.targetInfo;
+          state.targets.set(info.targetId, info);
           console.log(
-            `[tsm] [${browserName}] target created: ${params.targetInfo.type} ${params.targetInfo.targetId}`
+            `[tsm] [${browserName}] target created: ${info.type} ${info.targetId}`
           );
+          // In full (event-driven) mode: attach to new page/iframe targets as they
+          // appear. This is the safe alternative to setAutoAttach — the target is
+          // already live before we attach, so its JS is never paused by our session.
+          if (
+            shouldUseEventDrivenAttach(this.config?.capture?.bisectCapture ?? 'full') &&
+            RELEVANT_TARGET_TYPES.has(info.type)
+          ) {
+            this._attachToTarget(browserName, info.targetId).catch(() => {});
+          }
         }
         break;
       case 'Target.targetDestroyed':
@@ -345,6 +502,17 @@ export class TargetSessionManager extends EventEmitter {
     const { sessionId, targetInfo } = params;
     const { targetId, type: targetType, url } = targetInfo ?? {};
 
+    // Deduplicate: if we already have a live session for this targetId, ignore the new one.
+    // This can happen when setAutoAttach fires AND we also manually call attachToTarget.
+    for (const [existingSessionId, entry] of state.sessions) {
+      if (entry.targetId === targetId && existingSessionId !== sessionId) {
+        console.log(
+          `[tsm] [${browserName}] ignoring duplicate attach for target ${targetId} (already session ${existingSessionId})`
+        );
+        return;
+      }
+    }
+
     // Record in DB
     let dbRowId;
     try {
@@ -371,8 +539,10 @@ export class TargetSessionManager extends EventEmitter {
     // Update target info cache
     if (targetInfo) state.targets.set(targetId, targetInfo);
 
+    const ctx = targetInfo?.browserContextId ?? null;
+    const ctxHint = ctx ? ` context=${ctx}` : '';
     console.log(
-      `[tsm] [${browserName}] attached to ${targetType} target ${targetId} (session ${sessionId})`
+      `[tsm] [${browserName}] attached to ${targetType} target ${targetId} (session ${sessionId})${ctxHint}`
     );
 
     // Enable domains for relevant targets
@@ -390,8 +560,8 @@ export class TargetSessionManager extends EventEmitter {
       targetType,
       url,
       dbRowId,
-      // Convenience helper: send a CDP command scoped to this session
-      cdpSend: (method, params) => state.cdp.send(method, params ?? {}, sessionId),
+      // Convenience helper: send a CDP command scoped to this session (optional timeoutMs for slow calls)
+      cdpSend: (method, params, timeoutMs) => state.cdp.send(method, params ?? {}, sessionId, timeoutMs),
     });
   }
 
