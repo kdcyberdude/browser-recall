@@ -319,6 +319,15 @@ export class NetworkInspector extends EventEmitter {
      * @type {Map<number, Promise<unknown>>}
      */
     this._bodyFetchChains = new Map();
+
+    /**
+     * Session IDs that have been detached while body-fetch tasks were still
+     * queued in _bodyFetchChains.  Tasks check this set before calling CDP so
+     * they can bail silently instead of producing "No resource with given
+     * identifier found" WARN noise.
+     * @type {Set<string>}
+     */
+    this._detachedSessions = new Set();
   }
 
   /**
@@ -331,8 +340,17 @@ export class NetworkInspector extends EventEmitter {
   async _cdpGetResponseBody(pending, cdpSend) {
     const bid = Number(pending.browserSessionId);
     const prev = this._bodyFetchChains.get(bid) ?? Promise.resolve();
-    const timeoutMs = Number(this.config?.capture?.getResponseBodyTimeoutMs ?? 30_000) || 30_000;
-    const task = () => cdpSend('Network.getResponseBody', { requestId: pending.cdpRequestId }, timeoutMs);
+    const timeoutMs = Number(this.config?.capture?.getResponseBodyTimeoutMs ?? 8_000) || 8_000;
+    const task = () => {
+      // If the target session was destroyed between when this task was queued
+      // and when it runs, skip the CDP call entirely — the browser will have
+      // already discarded the resource and would return "No resource with given
+      // identifier found".
+      if (this._detachedSessions.has(pending.sessionId)) {
+        return Promise.reject(Object.assign(new Error('session detached'), { _skipLog: true }));
+      }
+      return cdpSend('Network.getResponseBody', { requestId: pending.cdpRequestId }, timeoutMs);
+    };
     const done = prev.then(task, task);
     this._bodyFetchChains.set(bid, done.catch(() => {}));
     return done;
@@ -393,6 +411,10 @@ export class NetworkInspector extends EventEmitter {
     if (!this._sessions.has(sessionId)) return;
     this._sessions.delete(sessionId);
 
+    // Mark as detached so any body-fetch tasks still queued in _bodyFetchChains
+    // for this session's requests know to bail out silently.
+    this._detachedSessions.add(sessionId);
+
     // Drop any pending requests for this session
     for (const key of this._pending.keys()) {
       if (key.startsWith(`${sessionId}:`)) {
@@ -417,6 +439,10 @@ export class NetworkInspector extends EventEmitter {
   stop() {
     this._sessions.clear();
     this._pending.clear();
+    this._detachedSessions.clear();
+    // Drop references to in-flight body-fetch chains so their pending CDP
+    // timeout timers don't hold the event loop open during shutdown.
+    this._bodyFetchChains.clear();
   }
 
   // ── Metrics ────────────────────────────────────────────────────────────────
@@ -1008,7 +1034,19 @@ export class NetworkInspector extends EventEmitter {
     } catch (err) {
       captureSuccess = false;
       captureError = err.message ?? String(err);
-      _log.warn('response-body-failed', { requestId: pending.cdpRequestId, error: captureError });
+      // Suppress noisy but expected failures:
+      //  • "session detached"      — target was destroyed while the task was queued
+      //  • "No resource with given identifier found" — tab navigated away before
+      //    the body was fetched (body already evicted by the browser)
+      // These are logged at DEBUG to keep the noise floor low.
+      // Genuine timeouts / unexpected errors stay at WARN.
+      if (err._skipLog) {
+        // completely silent — already logged nothing
+      } else if (captureError.includes('No resource with given identifier found')) {
+        _log.debug('response-body-gone', { requestId: pending.cdpRequestId, url: pending.url });
+      } else {
+        _log.warn('response-body-failed', { requestId: pending.cdpRequestId, error: captureError });
+      }
     }
 
     if (this._shouldSkipIdenticalNetworkCapture(pending, bodyString)) {

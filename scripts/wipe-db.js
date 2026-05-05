@@ -14,7 +14,7 @@
  */
 
 import { createRequire } from 'node:module';
-import { readFileSync, existsSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
@@ -71,15 +71,73 @@ if (!existsSync(dbPath)) {
 const { runSchema } = await import('../storage/db.js');
 const { wipeAllData } = await import('../storage/wipe-all-data.js');
 
-const db = new Database(dbPath);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
-db.pragma('busy_timeout = 30000');
-runSchema(db);
+function applyPragmas(db) {
+  db.pragma('journal_mode = WAL');
+  db.pragma('foreign_keys = ON');
+  db.pragma('busy_timeout = 30000');
+}
 
-console.log(`Wiping all rows in ${dbPath} …`);
-wipeAllData(db);
-db.exec('VACUUM;');
-db.close();
+function isCorruptDatabaseError(err) {
+  return (
+    err?.code === 'SQLITE_CORRUPT' ||
+    err?.code === 'SQLITE_CORRUPT_VTAB' ||
+    err?.code === 'SQLITE_NOTADB' ||
+    /database disk image is malformed|file is not a database/i.test(err?.message ?? '')
+  );
+}
 
-console.log('Done. Database is empty (schema preserved). Restart the daemon to record again.');
+function quarantineDatabaseFiles(path) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const moved = [];
+  for (const file of [path, `${path}-wal`, `${path}-shm`]) {
+    if (!existsSync(file)) continue;
+    const target = `${file}.corrupt-${stamp}`;
+    renameSync(file, target);
+    moved.push(target);
+  }
+  return moved;
+}
+
+function openDb(path) {
+  const db = new Database(path);
+  applyPragmas(db);
+  return db;
+}
+
+function rebuildEmptyDatabase(path) {
+  const db = openDb(path);
+  try {
+    runSchema(db);
+  } finally {
+    db.close();
+  }
+}
+
+function wipeDatabase(path) {
+  const db = openDb(path);
+  try {
+    runSchema(db);
+    console.log(`Wiping all rows in ${path} …`);
+    wipeAllData(db);
+    db.exec('VACUUM;');
+  } finally {
+    db.close();
+  }
+}
+
+try {
+  wipeDatabase(dbPath);
+  console.log('Done. Database is empty (schema preserved). Restart the daemon to record again.');
+} catch (err) {
+  if (!isCorruptDatabaseError(err)) {
+    throw err;
+  }
+
+  console.warn(`Database is corrupt (${err.code ?? err.message}). Recreating an empty database.`);
+  const moved = quarantineDatabaseFiles(dbPath);
+  for (const file of moved) {
+    console.warn(`Quarantined corrupt file: ${file}`);
+  }
+  rebuildEmptyDatabase(dbPath);
+  console.log('Done. Corrupt database was quarantined and a fresh empty schema was created.');
+}

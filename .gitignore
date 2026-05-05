@@ -1,7 +1,5 @@
 # Local SQLite data (browser history, cookies, network — never commit)
-recall.db
-recall.db-wal
-recall.db-shm
+recall.db*
 *.db
 *.db-wal
 *.db-shm

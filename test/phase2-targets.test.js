@@ -654,6 +654,119 @@ describe('TargetSessionManager: existing targets enumeration', () => {
   });
 });
 
+// 5b. Non-default browser context (incognito) — skip unless captureIncognito
+describe('TargetSessionManager: non-default browser context (incognito)', () => {
+  it('does not call attachToTarget when browserContextId is set and captureIncognito is false', async () => {
+    const attachedTargets = [];
+    const ctx = await setup((s) => {
+      s.on('Target.getTargets', () => ({
+        targetInfos: [
+          { targetId: 'normal-page', type: 'page', url: 'https://a.com' },
+          {
+            targetId: 'incog-page',
+            type: 'page',
+            url: 'https://b.com',
+            browserContextId: 'incognito-ctx-1',
+          },
+        ],
+      }));
+      s.on('Target.attachToTarget', (params) => {
+        attachedTargets.push(params.targetId);
+        return { sessionId: `session-for-${params.targetId}` };
+      });
+    });
+
+    try {
+      await ctx.tsm.attachToBrowser({
+        browserName: 'test',
+        ws: ctx.ws,
+        browserSessionId: ctx.browserSessionId,
+      });
+      await waitFor(() => attachedTargets.length >= 1, 2000);
+      assert.ok(attachedTargets.includes('normal-page'));
+      assert.ok(!attachedTargets.includes('incog-page'));
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('calls attachToTarget for incognito when capture.captureIncognito is true', async () => {
+    const attachedTargets = [];
+    const ctx = await setup(
+      (s) => {
+        s.on('Target.getTargets', () => ({
+          targetInfos: [
+            {
+              targetId: 'incog-page',
+              type: 'page',
+              url: 'https://b.com',
+              browserContextId: 'incognito-ctx-1',
+            },
+          ],
+        }));
+        s.on('Target.attachToTarget', (params) => {
+          attachedTargets.push(params.targetId);
+          return { sessionId: `session-for-${params.targetId}` };
+        });
+      },
+      { capture: { captureIncognito: true } }
+    );
+
+    try {
+      await ctx.tsm.attachToBrowser({
+        browserName: 'test',
+        ws: ctx.ws,
+        browserSessionId: ctx.browserSessionId,
+      });
+      await waitFor(() => attachedTargets.includes('incog-page'), 2000);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('detaches immediately on attachedToTarget when browserContextId set and captureIncognito is false', async () => {
+    const detachCalls = [];
+    const attachedEvts = [];
+    const ctx = await setup(
+      (s) => {
+        s.on('Target.detachFromTarget', (params) => {
+          detachCalls.push(params);
+          return {};
+        });
+      },
+      { capture: { bisectCapture: 'connect-only' } }
+    );
+    ctx.tsm.on('target-attached', (evt) => attachedEvts.push(evt));
+
+    try {
+      await ctx.tsm.attachToBrowser({
+        browserName: 'test',
+        ws: ctx.ws,
+        browserSessionId: ctx.browserSessionId,
+      });
+
+      ctx.server.sendEvent({
+        method: 'Target.attachedToTarget',
+        params: {
+          sessionId: 'incog-session',
+          targetInfo: {
+            targetId: 'incog-t1',
+            type: 'page',
+            url: 'https://private.example/',
+            browserContextId: 'incognito-ctx-2',
+          },
+        },
+      });
+
+      await waitFor(() => detachCalls.length >= 1, 2000);
+      assert.equal(detachCalls[0].sessionId, 'incog-session');
+      assert.equal(attachedEvts.length, 0, 'target-attached should not fire for skipped context');
+    } finally {
+      await ctx.close();
+    }
+  });
+});
+
 // 6. DB: target_session inserted on attach
 describe('DB: target_session inserted on attach', () => {
   let ctx;

@@ -37,11 +37,21 @@ async function makeMockBrowserDir(port, wsPath) {
 
 /**
  * Start a ws WebSocketServer on an available OS-assigned port.
+ * Also serves GET /json/version so BrowserWatcher's HTTP pre-probe succeeds.
  * Returns { wss, port, close, closeAllClients }.
  */
 function startMockWsServer() {
   return new Promise((resolve) => {
-    const httpServer = createServer();
+    const httpServer = createServer((req, res) => {
+      if (req.url === '/json/version') {
+        const body = JSON.stringify({ Browser: 'mock/1.0', webSocketDebuggerUrl: `ws://127.0.0.1:0/` });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(body);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
     const wss = new WebSocketServer({ server: httpServer });
     httpServer.listen(0, '127.0.0.1', () => {
       const { port } = httpServer.address();

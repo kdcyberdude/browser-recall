@@ -65,12 +65,12 @@ Configure under `knowledge` in `[config/defaults.json](config/defaults.json)`.
 
 **MCP server** (Model Context Protocol) exposes tools for LLMs: `get_current_context`, `get_api_schema`, `get_domain_knowledge`, `search_history`, `replay_api_call`, etc.
 
-```bash
-npm run mcp
-# Uses RECALL_DB_PATH (default ./recall.db) and optional RECALL_CONFIG_PATH
-```
+The MCP server starts automatically when the daemon starts (`npm start`). Wire your MCP client (Claude Desktop, Cursor, etc.) to `node mcp/index.js` with stdio transport — it will connect to the same database the daemon is writing to.
 
-Wire the MCP client (Claude Desktop, Cursor, etc.) to `node mcp/index.js` with stdio transport.
+```jsonc
+// Example Cursor / Claude Desktop MCP config
+{ "command": "node", "args": ["/path/to/browser_recall/mcp/index.js"] }
+```
 
 ## Features
 
@@ -152,6 +152,7 @@ Edit `config/defaults.json` or use environment variables:
 | `capture.captureNetwork`           | —                    | `true`            | Capture network requests/responses                                                                                                                                                         |
 | `capture.captureCookies`           | —                    | `true`            | Capture cookie snapshots                                                                                                                                                                   |
 | `capture.captureWebSockets`        | —                    | `true`            | Capture WebSocket sessions and messages                                                                                                                                                    |
+| `capture.captureIncognito`         | `RECALL_CAPTURE_INCOGNITO` | `false`      | When `true`, attach to non-default browser contexts (incognito). Default is off so private windows are not monitored until you opt in.                                                      |
 | `capture.jsFallbackEnabled`        | —                    | `false`           | Enable JS-level fetch/XHR interception as fallback                                                                                                                                         |
 | `capture.excludeDomains`           | —                    | `[]`              | Domain list to skip entirely                                                                                                                                                               |
 | `capture.excludeUrlPatterns`       | —                    | `[]`              | URL substring patterns to skip                                                                                                                                                             |
@@ -325,7 +326,7 @@ recall/
 
 - **Single machine only** — Recall runs on the same machine as the browser. Remote CDP is not supported.
 - **Chromium only** — Firefox DevTools Protocol (FDTP) is not supported. Only Chromium-based browsers (Chrome, Brave, Edge, Arc) work.
-- **Incognito / extra profiles** — Recall attaches to every `page` and `iframe` target the browser exposes over CDP, including incognito windows (they use a different `browserContextId` but are still regular targets). You must connect to the same running browser instance (for example the profile that has remote debugging enabled). A completely separate Chrome process with debugging disabled is invisible, as expected.
+- **Incognito / extra profiles** — By default Recall does **not** attach to targets in a non-default browser context (Chrome sets `browserContextId` on incognito tabs). Set `capture.captureIncognito` to `true` or `RECALL_CAPTURE_INCOGNITO=true` to monitor those windows. Normal profile tabs are unchanged. You must connect to the same running browser instance (for example the profile that has remote debugging enabled). A completely separate Chrome process with debugging disabled is invisible, as expected.
 - **Static assets filtered** — `.js`, `.css`, image, font, and sourcemap requests are filtered out by default to reduce noise. Adjust `EXCLUDED_EXTENSIONS` in `network-inspector.js` if you need them.
 - **Response body capture is best-effort** — Bodies are retrieved via `Network.getResponseBody` after load completes. Streamed or early-terminated responses may fail silently; `body_success_rate` in health metrics tracks this.
 - **AX tree size** — Very complex pages may produce large AX snapshots. The stored tree is capped at 50,000 characters and 20 levels deep.

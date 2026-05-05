@@ -248,7 +248,9 @@ export class TargetSessionManager extends EventEmitter {
     /** @type {Map<string, object>} targetId → targetInfo */
     const targets = new Map();
 
-    const state = { browserName, browserSessionId, cdp, sessions, targets };
+    /** @type {Set<string>} targetIds with an in-flight attachToTarget call */
+    const pendingAttach = new Set();
+    const state = { browserName, browserSessionId, cdp, sessions, targets, pendingAttach };
     this._browsers.set(browserName, state);
 
     // Forward CDP events to our handler
@@ -263,20 +265,6 @@ export class TargetSessionManager extends EventEmitter {
     if (!shouldSendAutoAttach(bisect) && !shouldAttachToTargets(bisect) && !shouldUseEventDrivenAttach(bisect)) {
       console.log(`[tsm] [${browserName}] bisect=${bisect} — WebSocket held, no CDP commands sent`);
       return;
-    }
-
-    // full mode: use setDiscoverTargets so we get targetCreated events and can
-    // attach to new JS-opened tabs AFTER they are already live. This avoids
-    // the setAutoAttach race that causes new tabs to pause waiting for the debugger.
-    if (shouldUseEventDrivenAttach(bisect)) {
-      try {
-        await cdp.send('Target.setDiscoverTargets', { discover: true });
-      } catch (err) {
-        console.error(
-          `[tsm] [${browserName}] failed to enable target discovery:`,
-          err.message
-        );
-      }
     }
 
     // Bisect modes (connect-only / domains-only): use the old setAutoAttach path.
@@ -310,6 +298,22 @@ export class TargetSessionManager extends EventEmitter {
         }
       } catch (err) {
         console.error(`[tsm] [${browserName}] failed to enumerate targets:`, err.message);
+      }
+    }
+
+    // full mode: enable target discovery AFTER the getTargets enumeration is
+    // complete.  If we called setDiscoverTargets before getTargets, targetCreated
+    // events would start arriving while the loop is still running, causing
+    // _attachToTarget to be called concurrently for the same targets and
+    // producing duplicate flat-sessions on each tab.
+    if (shouldUseEventDrivenAttach(bisect)) {
+      try {
+        await cdp.send('Target.setDiscoverTargets', { discover: true });
+      } catch (err) {
+        console.error(
+          `[tsm] [${browserName}] failed to enable target discovery:`,
+          err.message
+        );
       }
     }
   }
@@ -359,16 +363,54 @@ export class TargetSessionManager extends EventEmitter {
   // ── Private ───────────────────────────────────────────────────────────────
 
   /**
+   * Chrome omits `browserContextId` on Target.TargetInfo for the default profile;
+   * incognito and other isolated contexts include a non-empty id.
+   *
+   * @param {object|null|undefined} targetInfo
+   * @returns {boolean} true if this target should be attached / kept attached
+   */
+  _shouldCaptureBrowserContext(targetInfo) {
+    if (this.config?.capture?.captureIncognito === true) return true;
+    const id = targetInfo?.browserContextId;
+    if (typeof id === 'string' && id.length > 0) return false;
+    return true;
+  }
+
+  /**
    * @param {string} browserName
    * @param {string} targetId
    */
   async _attachToTarget(browserName, targetId) {
     const state = this._browsers.get(browserName);
     if (!state) return;
+
+    const info = state.targets.get(targetId);
+    if (!this._shouldCaptureBrowserContext(info)) {
+      console.log(
+        `[tsm] [${browserName}] skip attach: non-default browser context ` +
+          `(e.g. incognito); enable capture.captureIncognito or RECALL_CAPTURE_INCOGNITO=true`
+      );
+      return;
+    }
+
+    // If a session for this target is already live, skip entirely.
+    for (const entry of state.sessions.values()) {
+      if (entry.targetId === targetId) return;
+    }
+
+    // If an attachToTarget call is already in-flight for this target, skip.
+    // Without this guard, concurrent calls (getTargets loop + targetCreated event)
+    // both succeed and the browser creates two flat-sessions on the same target,
+    // causing every CDP event to be delivered — and processed — twice.
+    if (state.pendingAttach.has(targetId)) return;
+    state.pendingAttach.add(targetId);
+
     try {
       await state.cdp.send('Target.attachToTarget', { targetId, flatten: true });
-      // The actual session registration happens in the Target.attachedToTarget event handler
+      // Session registration happens in the Target.attachedToTarget event handler,
+      // which also removes targetId from pendingAttach.
     } catch (err) {
+      state.pendingAttach.delete(targetId);
       this._attachFailureCount++;
       console.error(
         `[tsm] [${browserName}] failed to attach to target ${targetId}:`,
@@ -502,6 +544,24 @@ export class TargetSessionManager extends EventEmitter {
     const { sessionId, targetInfo } = params;
     const { targetId, type: targetType, url } = targetInfo ?? {};
 
+    // Clear the in-flight marker set by _attachToTarget so future targetCreated
+    // events for this target won't be suppressed after a reconnect.
+    state.pendingAttach.delete(targetId);
+
+    if (!this._shouldCaptureBrowserContext(targetInfo)) {
+      state.cdp.send('Target.detachFromTarget', { sessionId }).catch((err) => {
+        console.warn(
+          `[tsm] [${browserName}] could not detach non-default context session:`,
+          err.message
+        );
+      });
+      console.log(
+        `[tsm] [${browserName}] detached immediately: non-default browser context ` +
+          `(e.g. incognito); enable capture.captureIncognito or RECALL_CAPTURE_INCOGNITO=true`
+      );
+      return;
+    }
+
     // Deduplicate: if we already have a live session for this targetId, ignore the new one.
     // This can happen when setAutoAttach fires AND we also manually call attachToTarget.
     for (const [existingSessionId, entry] of state.sessions) {
@@ -628,6 +688,7 @@ export class TargetSessionManager extends EventEmitter {
     }
 
     state.cdp.destroy();
+    state.pendingAttach.clear();
     this._browsers.delete(browserName);
   }
 }

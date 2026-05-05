@@ -1,7 +1,8 @@
 import { createRequire } from 'node:module';
 import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
+import { spawn } from 'node:child_process';
 
 const require = createRequire(import.meta.url);
 const defaultConfig = require('../config/defaults.json');
@@ -40,9 +41,17 @@ if (baseConfig.observability?.maxLogBufferSize != null) {
   setMaxLogBufferSize(baseConfig.observability.maxLogBufferSize);
 }
 
+const envCaptureIncognito =
+  process.env.RECALL_CAPTURE_INCOGNITO === '1' ||
+  process.env.RECALL_CAPTURE_INCOGNITO === 'true';
+
 const config = {
   ...baseConfig,
-  capture: { ...baseConfig.capture, bisectCapture },
+  capture: {
+    ...baseConfig.capture,
+    bisectCapture,
+    captureIncognito: envCaptureIncognito ? true : baseConfig.capture.captureIncognito === true,
+  },
   storage: {
     ...baseConfig.storage,
     dbPath: process.env.RECALL_DB_PATH ?? baseConfig.storage.dbPath,
@@ -285,6 +294,36 @@ targetSessionManager.on('session-event', (evt) => {
   interactionLogger.handleSessionEvent(evt.sessionId, evt.method, evt.params);
 });
 
+// --- MCP child process ---
+// The MCP server speaks JSON-RPC over stdio and must run as a separate process
+// so its stdin/stdout remain clean for the MCP client (Cursor, Claude Desktop, etc.).
+// We spawn it here so `npm start` is the only command needed.
+let mcpChild = null;
+if (config.mcp?.enabled !== false) {
+  const mcpEntry = resolve(__dirname, '../mcp/index.js');
+  const mcpEnv = { ...process.env };
+  if (config.storage.dbPath) mcpEnv.RECALL_DB_PATH = config.storage.dbPath;
+  if (process.env.RECALL_CONFIG_PATH) mcpEnv.RECALL_CONFIG_PATH = process.env.RECALL_CONFIG_PATH;
+
+  mcpChild = spawn(process.execPath, [mcpEntry], {
+    env: mcpEnv,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  mcpChild.stderr.on('data', (chunk) => {
+    process.stderr.write(`[recall:mcp] ${chunk}`);
+  });
+
+  mcpChild.on('exit', (code, signal) => {
+    if (code !== 0 && code !== null) {
+      console.error(`[recall] MCP process exited unexpectedly (code=${code}, signal=${signal})`);
+    }
+    mcpChild = null;
+  });
+
+  console.log(`[recall] MCP server started (pid ${mcpChild.pid}) — connect via stdio`);
+}
+
 // --- Start ---
 await browserWatcher.start();
 
@@ -295,12 +334,22 @@ console.log(`[recall] health: http://localhost:${config.health.port}/health`);
 // --- Graceful shutdown ---
 async function shutdown(signal) {
   console.log(`\n[recall] received ${signal}, shutting down…`);
+
+  // Hard deadline: always exit within 5 seconds regardless of what hangs.
+  // Do NOT unref — this must fire even if in-flight promises drain the loop.
+  setTimeout(() => {
+    console.error('[recall] shutdown timed out — forcing exit');
+    process.exit(1);
+  }, 5_000);
+
   try {
     // Stop browser watcher first to prevent new connections
     await browserWatcher.stop();
     // Stop health server
     await closeHealthServer();
-    // Stop all daemon modules
+    // Stop all daemon modules (TSM.stop calls cdp.destroy which cancels all
+    // in-flight CDP pending timers — do this before networkInspector.stop so
+    // body-fetch chains have no live cdpSend to call).
     targetSessionManager.stop();
     networkInspector.stop();
     navigationTracker.stop();
@@ -311,6 +360,10 @@ async function shutdown(signal) {
     if (isFullCapture(bisectCapture)) {
       knowledgeExtractor.stop();
     }
+    // Terminate the MCP child process
+    if (mcpChild) {
+      mcpChild.kill('SIGTERM');
+    }
     // Close DB last
     db.close();
     console.log('[recall] clean shutdown complete');
@@ -320,8 +373,18 @@ async function shutdown(signal) {
   process.exit(0);
 }
 
-process.once('SIGINT', () => shutdown('SIGINT'));
-process.once('SIGTERM', () => shutdown('SIGTERM'));
+let _shuttingDown = false;
+function handleSignal(signal) {
+  if (_shuttingDown) {
+    console.log(`\n[recall] forced exit (second ${signal})`);
+    process.exit(1);
+  }
+  _shuttingDown = true;
+  shutdown(signal);
+}
+
+process.on('SIGINT', () => handleSignal('SIGINT'));
+process.on('SIGTERM', () => handleSignal('SIGTERM'));
 
 process.on('uncaughtException', (err) => {
   console.error('[recall] uncaughtException:', err);
