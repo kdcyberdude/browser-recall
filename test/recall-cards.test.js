@@ -116,6 +116,11 @@ describe('RecallService', () => {
     assert.match(svc.lookup('s1', { site: 'shop', intent: 'orders' }), /effect: page GET from page \/$/m);
     assert.equal(svc.lookup('s1', { site: 'forum', intent: 'x' }), "no cards recorded for site 'forum'; sites with cards: shop");
     assert.equal(await svc.replay('s1', { card_id: 'nope', params: {} }), "error: unknown card_id 'nope'");
+    svc.addCards('lib', [{ ...card, effect: 'page GET from page /lib' }]);  // written last, but listed first below
+    await svc.bind('s3', { stores: ['lib', 'ep1'] });
+    assert.match(svc.lookup('s3', { site: 'shop', intent: 'orders' }), /effect: page GET from page \/$/m);
+    await svc.bind('s4', { stores: ['ep1', 'lib'] });
+    assert.match(svc.lookup('s4', { site: 'shop', intent: 'orders' }), /effect: page GET from page \/lib$/m);
     await svc.bind('s2', { stores: ['other'] });
     assert.equal(svc.lookup('s2', { site: 'shop', intent: 'orders' }), "no cards recorded for site 'shop'");
   });
@@ -152,5 +157,14 @@ describe('durable response bodies', () => {
     calls.length = 0;
     await new TargetSessionManager({ capture: { durableBodyBufferBytes: 0 } }, null)._enableNetwork(cdp(false), 'S');
     assert.deepEqual(calls, [{}]);
+  });
+});
+
+describe('regex escaping', () => {
+  it('escapes values with "-" or "." for unicode-flag patterns (a notice slot from a post title)', async () => {
+    const { escRe } = await import('../knowledge/cards.js');
+    const v = 'Beginner question about long-term results. Curious? (yes) [1] {2} a/b \\ $ ^ * + |';
+    assert.ok(new RegExp(`^${escRe(v)}$`, 'u').test(v));
+    assert.ok(new RegExp(`^${escRe(v)}$`).test(v));
   });
 });

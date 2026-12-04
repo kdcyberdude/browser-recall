@@ -242,8 +242,9 @@ function csrfSource(pages, field, value, cookies) {
   return `input[name="${field}"]`;
 }
 
-function escRe(s) {
-  return s.replace(/[.*+?^${}()|[\]\\\/-]/g, '\\$&');
+/** Escape for a RegExp (also valid with the `u` flag, which rejects `\-`). */
+export function escRe(s) {
+  return s.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&');
 }
 
 /** A recorded success message with this request's param values as {name} slots. */

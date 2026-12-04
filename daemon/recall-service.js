@@ -83,7 +83,7 @@ export class RecallService {
     const b = this._b(sess);
     if (!b.targetId) return { ok: false, error: 'record needs a bound target_id' };
     const page = this.tsm.getPageSession(b.targetId);
-    if (page && this.ni) await this.ni.flush(page.sessionId);
+    if (page && this.ni) await this.ni.flush(page.sessionId, 15_000); // body fetches queue per browser: allow for load
     const upTo = this._maxRequestId();
     const rec = readRecording(this.db, { targetSessionIds: this._targetSessionIds(b.targetId), afterRequestId: b.mark, upToRequestId: upTo, sites: b.sites });
     let cookies = {};
@@ -114,14 +114,21 @@ export class RecallService {
     })();
   }
 
-  /** Cards visible to a binding, latest row per id, in store (rowid) order. */
+  /**
+   * Cards visible to a binding: its stores in the order given (a later store wins for the same card id, like adding
+   * them to one store in that order), within a store in write order; a replaced card moves to the end (the harness
+   * RecallStore's INSERT OR REPLACE). Store order, not write time, decides: stores recorded concurrently stay
+   * deterministic.
+   */
   _rows(b, site = null) {
     const ph = b.stores.map(() => '?').join(',');
-    const rows = this.db.prepare(`SELECT rowid_seq, id, site, card, text FROM recall_cards WHERE store IN (${ph})
+    const rows = this.db.prepare(`SELECT rowid_seq, store, id, site, card, text FROM recall_cards WHERE store IN (${ph})
       ${site !== null ? 'AND site = ?' : ''} ORDER BY rowid_seq`).all(...b.stores, ...(site !== null ? [site] : []));
+    const rank = new Map(b.stores.map((s, i) => [s, i]));
+    rows.sort((x, y) => rank.get(x.store) - rank.get(y.store) || x.rowid_seq - y.rowid_seq);
     const latest = new Map();
-    for (const r of rows) latest.set(r.id, r);
-    return [...latest.values()].sort((x, y) => x.rowid_seq - y.rowid_seq).map((r) => ({ card: JSON.parse(r.card), text: r.text, site: r.site }));
+    for (const r of rows) { latest.delete(r.id); latest.set(r.id, r); }
+    return [...latest.values()].map((r) => ({ card: JSON.parse(r.card), text: r.text, site: r.site }));
   }
 
   cards(sess, { site = null } = {}) {

@@ -363,6 +363,13 @@ export class NetworkInspector extends EventEmitter {
      * @type {Set<string>}
      */
     this._detachedSessions = new Set();
+
+    /**
+     * Per CDP session id: requests that finished loading and are being persisted (post data / body fetch / insert),
+     * so flush() can wait for exactly these.
+     * @type {Map<string, Set<Promise<void>>>}
+     */
+    this._persisting = new Map();
   }
 
   /**
@@ -449,6 +456,7 @@ export class NetworkInspector extends EventEmitter {
     // Mark as detached so any body-fetch tasks still queued in _bodyFetchChains
     // for this session's requests know to bail out silently.
     this._detachedSessions.add(sessionId);
+    this._persisting.delete(sessionId);
 
     // Drop any pending requests for this session
     for (const key of this._pending.keys()) {
@@ -481,9 +489,10 @@ export class NetworkInspector extends EventEmitter {
     const end = Date.now() + timeoutMs;
     const inFlight = () => [...this._pending.keys()].some((k) => k.startsWith(`${sessionId}:`));
     while (inFlight() && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
-    const entry = this._sessions.get(sessionId);
-    const chain = entry ? this._bodyFetchChains.get(Number(entry.browserSessionId)) : null;
-    if (chain) await Promise.race([chain, new Promise((r) => setTimeout(r, Math.max(0, end - Date.now())))]);
+    // every finished request of this session that is still being persisted (its post data / body fetch can wait
+    // behind other pages' body fetches in the per-browser queue)
+    const work = [...(this._persisting.get(sessionId) ?? [])];
+    if (work.length) await Promise.race([Promise.all(work), new Promise((r) => setTimeout(r, Math.max(0, end - Date.now())))]);
     await new Promise((r) => setImmediate(r));
   }
 
@@ -491,6 +500,7 @@ export class NetworkInspector extends EventEmitter {
     this._sessions.clear();
     this._pending.clear();
     this._detachedSessions.clear();
+    this._persisting.clear();
     // Drop references to in-flight body-fetch chains so their pending CDP
     // timeout timers don't hold the event loop open during shutdown.
     this._bodyFetchChains.clear();
@@ -762,10 +772,14 @@ export class NetworkInspector extends EventEmitter {
     this._pending.delete(key);
 
     // Persist to DB asynchronously — never block the event loop
-    this._persistRequest(pending, cdpSend, finishedTimestamp, encodedDataLength).catch((err) => {
+    const work = this._persistRequest(pending, cdpSend, finishedTimestamp, encodedDataLength).catch((err) => {
       metrics.increment(M.NETWORK_ERROR);
       console.error(`[net-inspector] unexpected error persisting request ${cdpRequestId}:`, err.message);
     });
+    if (!this._persisting.has(sessionId)) this._persisting.set(sessionId, new Set());
+    const set = this._persisting.get(sessionId);
+    set.add(work);
+    work.finally(() => set.delete(work));
   }
 
   /**

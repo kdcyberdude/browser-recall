@@ -61,7 +61,7 @@ async function render(page, html, links) {
 
 const ACK_TOKEN = /\{([^{}]*)\}|“[^”]*”|"[^"]*"|[^\s{“"]+|\S/g;
 const NAME_RUN = '\\S+(?:\\s+\\S+)*?';
-const reEscape = (s) => s.replace(/[\\^$.*+?()[\]{}|\/-]/g, '\\$&');
+const reEscape = (s) => s.replace(/[\\^$.*+?()[\]{}|\/]/g, '\\$&');
 
 /**
  * A recorded success message as a pattern for the whole shown message (replay.py ack_pattern): plain words fixed in
