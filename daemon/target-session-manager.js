@@ -482,6 +482,27 @@ export class TargetSessionManager extends EventEmitter {
   }
 
   /**
+   * Network.enable with durable messages: response bodies are kept in the browser process, so a body is still there
+   * when the serialized Network.getResponseBody runs after the page navigated away (without it, the renderer drops
+   * the previous document's bodies on commit: "No resource with given identifier found"). Falls back to a plain
+   * enable on browsers without the option. capture.durableBodyBufferBytes = 0 turns it off.
+   */
+  async _enableNetwork(cdp, sessionId) {
+    const total = Number(this.config?.capture?.durableBodyBufferBytes ?? 100 * 1024 * 1024);
+    if (total > 0) {
+      try {
+        await cdp.send('Network.enable', {
+          maxTotalBufferSize: total,
+          maxResourceBufferSize: Math.min(total, 10 * 1024 * 1024), // Chrome's default per-resource limit
+          enableDurableMessages: true,
+        }, sessionId);
+        return;
+      } catch { /* older browser: plain enable below */ }
+    }
+    await cdp.send('Network.enable', {}, sessionId);
+  }
+
+  /**
    * Enable CDP domains on a newly attached session.
    * @param {string} browserName
    * @param {string} sessionId  CDP session id
@@ -494,7 +515,8 @@ export class TargetSessionManager extends EventEmitter {
     const cmds = ['Page.enable', 'Network.enable', 'Runtime.enable'];
     for (const method of cmds) {
       try {
-        await state.cdp.send(method, {}, sessionId);
+        if (method === 'Network.enable') await this._enableNetwork(state.cdp, sessionId);
+        else await state.cdp.send(method, {}, sessionId);
       } catch (err) {
         console.warn(
           `[tsm] [${browserName}] could not enable ${method} on session ${sessionId}:`,

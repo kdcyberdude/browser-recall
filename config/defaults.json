@@ -17,6 +17,7 @@
   "capture": {
     "bisectCapture": "full",
     "maxBodySizeBytes": 524288,
+    "durableBodyBufferBytes": 104857600,
     "getResponseBodyTimeoutMs": 8000,
     "maxWsPayloadBytes": 65536,
     "axSnapshotDebounceMs": 500,

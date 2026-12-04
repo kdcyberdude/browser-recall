@@ -120,3 +120,21 @@ describe('RecallService', () => {
     assert.equal(svc.lookup('s2', { site: 'shop', intent: 'orders' }), "no cards recorded for site 'shop'");
   });
 });
+
+describe('durable response bodies', () => {
+  it('enables Network with durable messages (bodies survive navigation), plain enable as fallback or when off', async () => {
+    const { TargetSessionManager } = await import('../daemon/target-session-manager.js');
+    const calls = [];
+    const cdp = (fail) => ({ send: async (m, p) => { calls.push(p); if (fail && p.enableDurableMessages) throw new Error('unknown'); return {}; } });
+    await new TargetSessionManager({ capture: {} }, null)._enableNetwork(cdp(false), 'S');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].enableDurableMessages, true);
+    assert.ok(calls[0].maxTotalBufferSize > 0);
+    calls.length = 0;
+    await new TargetSessionManager({ capture: {} }, null)._enableNetwork(cdp(true), 'S');
+    assert.deepEqual(calls.slice(1), [{}]);
+    calls.length = 0;
+    await new TargetSessionManager({ capture: { durableBodyBufferBytes: 0 } }, null)._enableNetwork(cdp(false), 'S');
+    assert.deepEqual(calls, [{}]);
+  });
+});
