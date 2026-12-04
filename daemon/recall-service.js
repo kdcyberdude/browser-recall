@@ -7,7 +7,7 @@
  * (recall_agent/harness/tools.py ToolEnv) byte for byte.
  *
  * Harness-only control calls (not model tools):
- *   bind({ target_id?, sites?, stores?, write_store? })  bind an MCP session to a page target, a site-name -> origin
+ *   bind({ target_id?, sites?, stores?, write_store?, max_resp_get? })  bind an MCP session to a page target, a site-name -> origin
  *       map and the card stores it may read (eval: one store per episode; real use: 'default'); starts a recording
  *       window at the current end of network_requests.
  *   record({ note?, store? })  build cards from the window's evidence (since the last bind/record), write them to a
@@ -64,8 +64,9 @@ export class RecallService {
     return this.db.prepare(`SELECT id FROM target_sessions WHERE target_id = ? OR parent_target_id = ?`).all(targetId, targetId).map((r) => r.id);
   }
 
-  async bind(sess, { target_id = null, sites = null, stores = null, write_store = null } = {}) {
+  async bind(sess, { target_id = null, sites = null, stores = null, write_store = null, max_resp_get = null } = {}) {
     const b = this._b(sess);
+    if (max_resp_get) b.maxRespGet = max_resp_get;
     if (sites) b.sites = sites;
     if (stores) b.stores = stores;
     if (write_store) b.writeStore = write_store;
@@ -159,7 +160,7 @@ export class RecallService {
     const origin = b.sites[card.site] ?? null;
     const page = this._page(b, origin ?? card.origin);
     if (!page) { this.stats.replay_failures += 1; return 'error: no live page to replay in (no recorded browser tab)'; }
-    const r = await replay(page, card, params || {}, origin, keep);
+    const r = await replay(page, card, params || {}, origin, keep, b.maxRespGet);
     if (!r.ok) this.stats.replay_failures += 1;
     if (r.error) return `error: ${r.error}`;
     return `status: ${str(r.status)}  check_passed: ${str(r.ok)}  final_url: ${r.url}  csrf_refreshed: ${str(r.csrf_refreshed)}\n`
