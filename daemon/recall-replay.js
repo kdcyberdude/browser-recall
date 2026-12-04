@@ -66,7 +66,8 @@ const reEscape = (s) => s.replace(/[\\^$.*+?()[\]{}|\/]/g, '\\$&');
 /**
  * A recorded success message as a pattern for the whole shown message (replay.py ack_pattern): plain words fixed in
  * order (the first even when capitalised); a {param} slot is the value sent (any text if none); a quoted title is any
- * quoted text; a run of names / numbers / other tokens is any run of words.
+ * quoted text; a run of names / numbers / other tokens is any run of words; the text after a label ("Verified: …")
+ * is any text when it holds no slot.
  */
 export function ackPattern(recorded, values = null) {
   const parts = []; let first = true;
@@ -84,6 +85,11 @@ export function ackPattern(recorded, values = null) {
       const fixed = !w || (/^[A-Za-z][A-Za-z'-]*$/.test(w) && (first || w[0] === w[0].toLowerCase()));
       if (fixed) parts.push(reEscape(t));
       else if (parts[parts.length - 1] !== NAME_RUN) parts.push(NAME_RUN);
+      const rest = recorded.slice(m.index + t.length);
+      if (t.endsWith(':') && /^\s/.test(rest) && rest.trim() && !/\{[^{}]*\}/.test(rest)) {
+        parts.push('.+'); // "Verified: <what was verified>": the text after a label is the request's object
+        break;
+      }
     }
     first = false;
   }

@@ -139,6 +139,10 @@ describe('replay success check (replay.py ack_pattern / signal_ok)', () => {
     assert.ok(signalOk('Added {qty} x Blue Mug to your cart', ['Added 3 x Red Lamp to your cart']));
     assert.ok(signalOk('Subscribed to f/gardening', ['Subscribed to f/cooking']));
     assert.ok(!signalOk('Saved', []) && signalOk('ok', ['anything']));
+    assert.ok(signalOk('Verified: Add a recovery phone number', ['Verified: Confirm your new email address']));
+    assert.ok(!signalOk('Verified: Add a recovery phone number', ['Not verified: wrong code']));
+    assert.ok(!signalOk('Verified: Add a recovery phone number', ['Verified:']));
+    assert.ok(!signalOk('Coupon created: {code}', ['Coupon created: OTHER'], { code: 'SAVE10' }));
   });
 });
 
