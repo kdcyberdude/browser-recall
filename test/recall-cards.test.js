@@ -23,7 +23,7 @@ describe('cards.js golden parity with the Python recorder', { skip: !existsSync(
   const runs = existsSync(FIXTURE) ? JSON.parse(readFileSync(FIXTURE, 'utf8')) : [];
   for (const run of runs) {
     it(`${run.template}: same cards and card text`, () => {
-      const cards = buildCards({ entries: run.entries, pages: run.pages, landings: new Map(run.landings), cookies: run.cookies, note: run.note });
+      const cards = buildCards({ entries: run.entries, pages: run.pages, pageUrls: run.page_urls, landings: new Map(run.landings), cookies: run.cookies, note: run.note });
       assert.deepEqual(cards.map((c) => c.id), run.cards.map((c) => c.id));
       assert.deepEqual(JSON.parse(JSON.stringify(cards)), run.cards);
       assert.deepEqual(cards.map(renderCard), run.texts);

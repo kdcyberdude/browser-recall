@@ -260,14 +260,19 @@ function noticeTemplate(msg, params) {
 /**
  * Turn recorded entries into endpoint cards (slot-less inference, as in real use; recorder.py build_cards with
  * slot_hints=False).
- * @param {{ entries: object[], pages: string[], landings: Map<string, [string, string]>, cookies: object,
- *           note?: string }} rec
+ * @param {{ entries: object[], pages: string[], pageUrls?: string[], landings: Map<string, [string, string]>,
+ *           cookies: object, note?: string }} rec
  * @returns {object[]}
  */
-export function buildCards({ entries, pages, landings, cookies = {}, note = '' }) {
+export function buildCards({ entries, pages, pageUrls = [], landings, cookies = {}, note = '' }) {
   const byVal = Object.create(null); // slot hints off (real use has no task slots)
   const scans = pages.filter(Boolean).map(scanControls);
-  const prefilled = new Set(scans.flatMap((s) => [...s.values]));
+  // a filter page echoing its own query (?milestone=v2.1 selecting v2.1) is not a prefilled value
+  const prefilled = new Set(pages.flatMap((h, i) => {
+    if (!h) return [];
+    const own = new Set(parseQsl(urlsplit(pageUrls[i] || '').query).map(([, v]) => v));
+    return [...scanControls(h).values].filter((v) => !own.has(v));
+  }));
   const hrefs = scans.flatMap((s) => s.hrefList);
   const forms = scans.flatMap((s) => s.forms);
   const parsed = entries.map(parseEntry);
