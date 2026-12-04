@@ -89,7 +89,7 @@ target, a site-name→origin map and card stores), `recall/record {note}` (build
 the last bind/record into `recall_cards`), `recall/cards`, `recall/stats`. Cards are built by `knowledge/cards.js`
 (a port of the Python agent harness recorder; `test/recall-cards.test.js` checks byte parity against golden
 fixtures) from `network_requests`/`network_responses` via `knowledge/card-source.js`; replay is
-`daemon/recall-replay.js` with the in-page JS in `daemon/replay-page-js.js` (generated, shared with the harness).
+`daemon/recall-replay.js` with the in-page JS in `daemon/replay-page-js.json` (the one source, also loaded by the harness; edit there).
 
 ## Features
 

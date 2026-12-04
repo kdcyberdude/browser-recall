@@ -121,6 +121,22 @@ describe('RecallService', () => {
   });
 });
 
+describe('replay success check (replay.py ack_pattern / signal_ok)', () => {
+  it('needs the recorded message: fixed words in order, slots = values sent, names and quoted titles variable', async () => {
+    const { signalOk } = await import('../daemon/recall-replay.js');
+    assert.ok(!signalOk('Product saved', ['Product was not saved']));
+    assert.ok(!signalOk('Product {name} saved', ['Product was not saved'], { name: 'Lamp' }));
+    assert.ok(signalOk('Product {name} saved', ['Product  lamp saved'], { name: 'Lamp' }));
+    assert.ok(signalOk('Order #{order_id} was canceled', ['Order #1646 was canceled'], { order_id: 1646 }));
+    assert.ok(signalOk('Conversation “30% off” moved to Trash', ['Conversation “Hello” moved to Trash']));
+    assert.ok(!signalOk('Conversation “30% off” moved to Trash', ['Conversation could not be moved to Trash']));
+    assert.ok(signalOk('You are now connected with Ann Lee', ['You are now connected with Mary Ann Smith']));
+    assert.ok(signalOk('Added {qty} x Blue Mug to your cart', ['Added 3 x Red Lamp to your cart']));
+    assert.ok(signalOk('Subscribed to f/gardening', ['Subscribed to f/cooking']));
+    assert.ok(!signalOk('Saved', []) && signalOk('ok', ['anything']));
+  });
+});
+
 describe('durable response bodies', () => {
   it('enables Network with durable messages (bodies survive navigation), plain enable as fallback or when off', async () => {
     const { TargetSessionManager } = await import('../daemon/target-session-manager.js');

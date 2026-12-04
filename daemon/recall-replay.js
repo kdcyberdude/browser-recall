@@ -57,30 +57,43 @@ async function render(page, html, links) {
   try { return await page.evaluate(RENDER_JS, [csp(html), links]); } catch { return null; }
 }
 
-// ── success-message check (replay.py signal_words / signal_ok) ─────────────
+// ── success-message check (replay.py ack_pattern / signal_ok) ──────────────
 
-const words = (text) => text.toLowerCase().match(/[a-z][a-z'-]*/g) || [];
+const ACK_TOKEN = /\{([^{}]*)\}|“[^”]*”|"[^"]*"|[^\s{“"]+|\S/g;
+const NAME_RUN = '\\S+(?:\\s+\\S+)*?';
+const reEscape = (s) => s.replace(/[\\^$.*+?()[\]{}|\/-]/g, '\\$&');
 
-export function signalWords(recorded) {
-  const text = recorded.replace(/\{[^}]*\}|“[^”]*”|"[^"]*"/g, ' ');
-  const out = new Set();
-  text.split(/\s+/).filter(Boolean).forEach((w0, i) => {
-    const w = w0.replace(/^[.,:;!?()[\]#]+|[.,:;!?()[\]#]+$/g, '');
-    if (/^[A-Za-z][A-Za-z'-]*$/.test(w) && !(i && w[0] === w[0].toUpperCase() && w[0] !== w[0].toLowerCase())) out.add(w.toLowerCase());
-  });
-  return out;
+/**
+ * A recorded success message as a pattern for the whole shown message (replay.py ack_pattern): plain words fixed in
+ * order (the first even when capitalised); a {param} slot is the value sent (any text if none); a quoted title is any
+ * quoted text; a run of names / numbers / other tokens is any run of words.
+ */
+export function ackPattern(recorded, values = null) {
+  const parts = []; let first = true;
+  for (const m of recorded.matchAll(ACK_TOKEN)) {
+    const t = m[0]; const slot = m[1];
+    if (slot !== undefined) {
+      let v = values ? values[slot] : undefined;
+      v = typeof v === 'string' ? v : (v === null || v === undefined || typeof v === 'object') ? null : pyDumps(v);
+      parts.push(v && v.trim() ? v.trim().split(/\s+/).map(reEscape).join('\\s*') : '.+?');
+    } else if ((t[0] === '“' || t[0] === '"') && t.length > 1) {
+      const c = t[t.length - 1];
+      parts.push(reEscape(t[0]) + '[^' + reEscape(c) + ']*' + reEscape(c));
+    } else {
+      const w = t.replace(/^[.,:;!?()[\]#]+|[.,:;!?()[\]#]+$/g, '');
+      const fixed = !w || (/^[A-Za-z][A-Za-z'-]*$/.test(w) && (first || w[0] === w[0].toLowerCase()));
+      if (fixed) parts.push(reEscape(t));
+      else if (parts[parts.length - 1] !== NAME_RUN) parts.push(NAME_RUN);
+    }
+    first = false;
+  }
+  return parts.join('\\s*');
 }
 
-export function signalOk(recorded, shown) {
+export function signalOk(recorded, shown, values = null) {
   if (recorded === 'ok') return shown.length > 0;
-  const want = signalWords(recorded);
-  return shown.some((t) => {
-    if (!want.size) return true;
-    const ws = new Set(words(t));
-    let hit = 0;
-    for (const w of want) if (ws.has(w)) hit++;
-    return hit >= 0.75 * want.size;
-  });
+  const re = new RegExp('^(?:' + ackPattern(recorded, values) + ')$', 'i');
+  return shown.some((t) => re.test(t.split(/\s+/).filter(Boolean).join(' ')));
 }
 
 // ── source-only text fallback (replay.py _text) ─────────────────────────────
@@ -274,17 +287,20 @@ async function _replay(page, card, params, origin, keepIds, maxRespGet) {
       } catch { ok = false; }
     }
   }
-  let notes, text;
+  let notes, text, rendered = true;
   if (r.ctype.includes('html')) {
     const view = await render(page, r.text, isGet);
     if (view) { notes = view.notices.map((n) => [n.text, !!n.err]); text = view.text; }
-    else { notes = notices(r.text); text = sourceText(r.text, r.ctype, isGet); }
+    else { rendered = false; notes = notices(r.text); text = sourceText(r.text, r.ctype, isGet); }
   } else {
     notes = [];
     text = r.ctype.includes('json') ? jsonText(r.text, keepIds) : sourceText(r.text, r.ctype);
   }
+  const statusOk = ok;
   if (notes.some(([, e]) => e)) ok = false;
-  else if (ok && want.notice && !signalOk(want.notice, notes.map(([t]) => t))) ok = false;
+  else if (ok && want.notice && !signalOk(want.notice, notes.map(([t]) => t), vals)) ok = false;
+  // unverified (null): the source alone cannot tell which messages are visible (CSS may hide a banner)
+  if (statusOk && !rendered && (notes.length || want.notice)) ok = null;
   const limit = isGet ? maxRespGet : MAX_RESP;
   const head = notes.length ? 'notice: ' + notes.map(([t, e]) => (e && !t.toLowerCase().startsWith('error') ? 'error: ' + t : t)).join(' / ') + '\n' : '';
   return {

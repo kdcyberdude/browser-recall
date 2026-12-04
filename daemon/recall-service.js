@@ -163,7 +163,7 @@ export class RecallService {
     const r = await replay(page, card, params || {}, origin, keep, b.maxRespGet);
     if (!r.ok) this.stats.replay_failures += 1;
     if (r.error) return `error: ${r.error}`;
-    return `status: ${str(r.status)}  check_passed: ${str(r.ok)}  final_url: ${r.url}  csrf_refreshed: ${str(r.csrf_refreshed)}\n`
+    return `status: ${str(r.status)}  check_passed: ${r.ok === null ? 'unverified' : str(r.ok)}  final_url: ${r.url}  csrf_refreshed: ${str(r.csrf_refreshed)}\n`
       + `response: ${r.response}`;
   }
 
