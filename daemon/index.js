@@ -294,12 +294,23 @@ targetSessionManager.on('session-event', (evt) => {
   interactionLogger.handleSessionEvent(evt.sessionId, evt.method, evt.params);
 });
 
+// --- Recall layer: agent-facing cards + replay, served over MCP HTTP in-process (needs the live CDP sessions) ---
+const { RecallService } = await import('./recall-service.js');
+const { startMcpHttpServer } = await import('../mcp/http.js');
+const recallService = new RecallService(db, targetSessionManager, networkInspector);
+let mcpHttpServer = null;
+const mcpHttpPort = process.env.RECALL_MCP_PORT ? parseInt(process.env.RECALL_MCP_PORT, 10) : config.mcp?.httpPort;
+if (config.mcp?.enabled !== false && mcpHttpPort) {
+  mcpHttpServer = startMcpHttpServer({ port: mcpHttpPort }, db, recallService);
+  mcpHttpServer.once('listening', () => console.log(`[recall] MCP HTTP listening on http://127.0.0.1:${mcpHttpServer.address().port}/mcp`));
+}
+
 // --- MCP child process ---
 // The MCP server speaks JSON-RPC over stdio and must run as a separate process
 // so its stdin/stdout remain clean for the MCP client (Cursor, Claude Desktop, etc.).
 // We spawn it here so `npm start` is the only command needed.
 let mcpChild = null;
-if (config.mcp?.enabled !== false) {
+if (config.mcp?.enabled !== false && config.mcp?.stdioChild !== false) {
   const mcpEntry = resolve(__dirname, '../mcp/index.js');
   const mcpEnv = { ...process.env };
   if (config.storage.dbPath) mcpEnv.RECALL_DB_PATH = config.storage.dbPath;
@@ -347,6 +358,7 @@ async function shutdown(signal) {
     await browserWatcher.stop();
     // Stop health server
     await closeHealthServer();
+    if (mcpHttpServer) mcpHttpServer.close();
     // Stop all daemon modules (TSM.stop calls cdp.destroy which cancels all
     // in-flight CDP pending timers — do this before networkInspector.stop so
     // body-fetch chains have no live cdpSend to call).

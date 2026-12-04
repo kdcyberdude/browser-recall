@@ -326,3 +326,20 @@ CREATE TRIGGER IF NOT EXISTS fts_network_responses_ad
     INSERT INTO fts_network_responses(fts_network_responses, rowid, response_body)
     VALUES ('delete', old.id, old.response_body);
   END;
+
+-- ── Recall cards (agent-facing endpoint cards; knowledge/cards.js) ───────────
+-- Derived from raw evidence by RecallService.record; rebuildable. `store` scopes cards: an eval episode reads only
+-- its own stores, real use reads 'default'. Latest row per (store, id) wins; lookup order is rowid order.
+CREATE TABLE IF NOT EXISTS recall_cards (
+  rowid_seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+  store                TEXT    NOT NULL,
+  id                   TEXT    NOT NULL,
+  site                 TEXT    NOT NULL,
+  card                 TEXT    NOT NULL,   -- card JSON
+  text                 TEXT    NOT NULL,   -- BM25 document (cards.js cardText)
+  created              REAL    NOT NULL,
+  first_request_id     INTEGER,            -- evidence window in network_requests
+  last_request_id      INTEGER,
+  UNIQUE(store, id)
+);
+CREATE INDEX IF NOT EXISTS idx_recall_cards_store_site ON recall_cards(store, site);

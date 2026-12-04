@@ -72,6 +72,25 @@ The MCP server starts automatically when the daemon starts (`npm start`). Wire y
 { "command": "node", "args": ["/path/to/browser_recall/mcp/index.js"] }
 ```
 
+### Recall layer for agents (MCP over HTTP, in the daemon)
+
+The daemon also serves an MCP endpoint at `http://127.0.0.1:<mcp.httpPort>/mcp` (default 7332, env `RECALL_MCP_PORT`;
+JSON-RPC over POST, session id in the `mcp-session-id` header). It runs inside the daemon so tools can use the live
+CDP sessions. Model-facing tools:
+
+- `recall_lookup(site, intent)` — BM25 top-5 **endpoint cards** for a site (method, URL pattern, typed params with
+  examples and allowed `<select>` values, CSRF source, effect, success check), ~300 tokens each.
+- `recall_replay(card_id, params)` — runs the request with new params **inside the recorded page** (`fetch` with the
+  page's own cookies), re-reads the CSRF token from the page, follows redirects, checks the recorded success
+  condition and returns `status / check_passed / final_url / csrf_refreshed` plus the response as page text.
+
+Harness-only JSON-RPC methods: `recall/bind {target_id, sites, stores, write_store}` (bind a session to a page
+target, a site-name→origin map and card stores), `recall/record {note}` (build cards from the evidence recorded since
+the last bind/record into `recall_cards`), `recall/cards`, `recall/stats`. Cards are built by `knowledge/cards.js`
+(a port of the Python agent harness recorder; `test/recall-cards.test.js` checks byte parity against golden
+fixtures) from `network_requests`/`network_responses` via `knowledge/card-source.js`; replay is
+`daemon/recall-replay.js` with the in-page JS in `daemon/replay-page-js.js` (generated, shared with the harness).
+
 ## Features
 
 

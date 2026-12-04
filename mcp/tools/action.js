@@ -199,7 +199,14 @@ async function _replayApiCall(db, { endpoint_id, path_params = {}, query_params 
     .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
     .join('&');
 
-  const url = `https://${endpoint.domain}${path}${qs ? '?' + qs : ''}`;
+  // Keep the scheme and port the endpoint was recorded with (localhost / dev servers are http and non-443).
+  const exampleUrl = db.prepare(`
+    SELECT nr.url FROM api_endpoint_examples ex JOIN network_requests nr ON nr.id = ex.network_request_id
+    WHERE ex.endpoint_id = ? ORDER BY ex.captured_at DESC LIMIT 1
+  `).get(endpoint_id)?.url;
+  let base = `https://${endpoint.domain}`;
+  try { if (exampleUrl) base = new URL(exampleUrl).origin; } catch { /* keep https */ }
+  const url = `${base}${path}${qs ? '?' + qs : ''}`;
 
   // Get session cookies for this domain
   const cookieData = _getCookies(db, endpoint.domain);

@@ -1,0 +1,122 @@
+/**
+ * Recall cards (knowledge/cards.js), the recall store/service and the capture fixes they depend on.
+ *
+ * The golden test feeds the Python harness recorder's recorded input (test/fixtures/cards-golden.json, made by
+ * halo/recall_bridge/gen_golden.py) to the JS port and expects byte-identical cards and card text.
+ */
+
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, existsSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+
+import { buildCards, renderCard, bm25Lookup, cardText, scanControls, notice } from '../knowledge/cards.js';
+import { pyDumps, pyRepr } from '../knowledge/pyfmt.js';
+import { shouldCapture, NetworkInspector } from '../daemon/network-inspector.js';
+import { readRecording } from '../knowledge/card-source.js';
+import { RecallService } from '../daemon/recall-service.js';
+import { createIsolatedDb } from '../storage/db.js';
+
+const FIXTURE = new URL('./fixtures/cards-golden.json', import.meta.url);
+
+describe('cards.js golden parity with the Python recorder', { skip: !existsSync(FIXTURE) && 'no fixture' }, () => {
+  const runs = existsSync(FIXTURE) ? JSON.parse(readFileSync(FIXTURE, 'utf8')) : [];
+  for (const run of runs) {
+    it(`${run.template}: same cards and card text`, () => {
+      const cards = buildCards({ entries: run.entries, pages: run.pages, landings: new Map(run.landings), cookies: run.cookies, note: run.note });
+      assert.deepEqual(cards.map((c) => c.id), run.cards.map((c) => c.id));
+      assert.deepEqual(JSON.parse(JSON.stringify(cards)), run.cards);
+      assert.deepEqual(cards.map(renderCard), run.texts);
+    });
+  }
+});
+
+describe('cards.js units', () => {
+  it('pyDumps / pyRepr match Python formatting', () => {
+    assert.equal(pyDumps({ b: [1, 'é'], a: true }, { sortKeys: true }), '{"a": true, "b": [1, "\\u00e9"]}');
+    assert.equal(pyDumps({ status: 302, redirect: '/x' }, { compact: true }), '{"status":302,"redirect":"/x"}');
+    assert.equal(pyRepr("it's"), '"it\'s"');
+    assert.equal(pyRepr('a\nb'), "'a\\nb'");
+  });
+
+  it('builds a form POST card with CSRF source, select options, redirect and success notice', () => {
+    const page = `<html><body><header><nav><a href="/">Home</a></nav></header><main>
+      <form method="post" action="/admin/coupons"><input type="hidden" name="_csrf" value="tok123">
+      <input name="code" value=""><select name="kind"><option value="percent">%</option><option value="fixed">$</option></select>
+      <button>Create</button></form></main></body></html>`;
+    const url = 'http://127.0.0.1:8100/admin/coupons';
+    const entries = [{
+      site: 'shop', method: 'POST', url, kind: 'document', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: '_csrf=tok123&code=SAVE10&kind=percent', status: 303, location: '/admin/coupons/17', resp_type: 'text/html',
+      resp: '', referer: 'http://127.0.0.1:8100/admin/coupons/new',
+    }];
+    const landings = new Map([[`POST ${url}`, ['ok', 'Coupon SAVE10 created']]]);
+    const [c] = buildCards({ entries, pages: [page], landings, cookies: {}, note: 'create coupon SAVE10' });
+    assert.equal(c.url_pattern, '/admin/coupons');
+    assert.deepEqual(c.csrf, { in: 'body', field: '_csrf', from: 'input[name="_csrf"]' });
+    assert.deepEqual(c.params.find((p) => p.name === 'kind').options, ['percent', 'fixed']);
+    assert.deepEqual(c.success, { status: 303, redirect: '/admin/coupons/{id}', notice: 'Coupon {code} created' });
+    const text = renderCard(c);
+    assert.match(text, /^card shop-[0-9a-f]{6}: POST \/admin\/coupons \(form body\)/);
+    assert.match(text, /csrf: body _csrf <- input\[name="_csrf"\] \(auto-refreshed on replay\)/);
+  });
+
+  it('BM25 lookup ranks the matching card first', () => {
+    const mk = (id, pattern, effect) => ({ id, site: 's', method: 'POST', url_pattern: pattern, params: [], effect, success: {}, body_type: '' });
+    const cards = [mk('a', '/forums/{forum_id}/subscribe', 'fetch'), mk('b', '/posts/{post_id}/vote', 'fetch')];
+    const rows = cards.map((card) => ({ card, text: cardText(card) }));
+    assert.equal(bm25Lookup(rows, 'upvote the post vote')[0].id, 'b');
+  });
+
+  it('scanControls and notice read forms and flash banners', () => {
+    const c = scanControls('<form action="/a" method="post"><textarea name="t">hi</textarea><input type="checkbox" name="x"></form>');
+    assert.deepEqual(c.forms[0].fields, { t: 'hi' });
+    assert.deepEqual(notice('<div role="status" class="flash ok">Saved</div><main></main>'), ['Saved', false]);
+  });
+});
+
+describe('capture fixes', () => {
+  it('tracker patterns match tokens, not substrings', () => {
+    assert.equal(shouldCapture('Document', 'http://127.0.0.1:8102/forum/f/chess'), true);
+    assert.equal(shouldCapture('Fetch', 'https://shop.example/shopping/collections/orders/1/tracking-info'), true);
+    assert.equal(shouldCapture('Fetch', 'https://www.google-analytics.com/g/collect?v=2'), false);
+    assert.equal(shouldCapture('Fetch', 'https://example.com/rum'), false);
+  });
+
+  it('persists the POST hop of a redirect (PRG) with its 3xx and Location', async () => {
+    const db = createIsolatedDb();
+    db.prepare(`INSERT INTO browser_sessions (id, browser_name, started_at) VALUES (1, 'b', 'x')`).run();
+    db.prepare(`INSERT INTO target_sessions (id, browser_session_id, target_id, target_type, attached_at) VALUES (1, 1, 'T', 'page', 'x')`).run();
+    const ni = new NetworkInspector({ capture: { dedupeApiMs: 0, dedupeDocMs: 0 } }, db);
+    const send = async (m) => (m === 'Network.getResponseBody' ? { body: '<div role="status">Done</div><main></main>' } : {});
+    ni.attachToSession({ sessionId: 'S', browserSessionId: 1, targetSessionDbId: 1, cdpSend: send });
+    const ev = (method, params) => ni.handleSessionEvent({ sessionId: 'S', method, params });
+    ev('Network.requestWillBeSent', { requestId: 'r1', type: 'Document', timestamp: 2e9, request: { url: 'http://h/items', method: 'POST', headers: {}, postData: 'a=1' } });
+    ev('Network.requestWillBeSent', { requestId: 'r1', type: 'Document', timestamp: 2e9, request: { url: 'http://h/items/5', method: 'GET', headers: {} },
+      redirectResponse: { status: 302, headers: { Location: '/items/5' }, mimeType: 'text/html' } });
+    ev('Network.responseReceived', { requestId: 'r1', response: { status: 200, headers: { 'content-type': 'text/html' }, mimeType: 'text/html' } });
+    ev('Network.loadingFinished', { requestId: 'r1', timestamp: 2e9 });
+    await ni.flush('S');
+    const rows = db.prepare(`SELECT nr.method, nr.request_body, resp.status_code FROM network_requests nr JOIN network_responses resp ON resp.network_request_id = nr.id ORDER BY nr.id`).all();
+    assert.deepEqual(rows, [{ method: 'POST', request_body: 'a=1', status_code: 302 }, { method: 'GET', request_body: null, status_code: 200 }]);
+    const rec = readRecording(db, { targetSessionIds: [1] });
+    assert.equal(rec.entries[0].location, '/items/5');
+    assert.deepEqual(rec.landings.get('POST http://h/items'), ['ok', 'Done']);
+  });
+});
+
+describe('RecallService', () => {
+  it('stores cards per store, latest wins, and renders lookup / unknown-card outputs like the harness', async () => {
+    const db = createIsolatedDb();
+    const svc = new RecallService(db, new EventEmitter());
+    const card = { id: 'shop-abc123', site: 'shop', method: 'GET', url_pattern: '/orders', origin: 'http://h', body_type: '', params: [], csrf: null, effect: 'page GET from page ?', success: { status: 200 }, page: '' };
+    svc.addCards('ep1', [card]);
+    svc.addCards('ep1', [{ ...card, effect: 'page GET from page /' }]);
+    await svc.bind('s1', { stores: ['ep1'] });
+    assert.match(svc.lookup('s1', { site: 'shop', intent: 'orders' }), /effect: page GET from page \/$/m);
+    assert.equal(svc.lookup('s1', { site: 'forum', intent: 'x' }), "no cards recorded for site 'forum'; sites with cards: shop");
+    assert.equal(await svc.replay('s1', { card_id: 'nope', params: {} }), "error: unknown card_id 'nope'");
+    await svc.bind('s2', { stores: ['other'] });
+    assert.equal(svc.lookup('s2', { site: 'shop', intent: 'orders' }), "no cards recorded for site 'shop'");
+  });
+});

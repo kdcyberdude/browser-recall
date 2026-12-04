@@ -54,7 +54,7 @@ export function createMcpServer(db, config = {}) {
         }
 
         try {
-          const result = await dispatch(db, method, params, id);
+          const result = await dispatch(db, method, params, id, config);
           if (result !== undefined && id !== undefined) {
             writeJson({ jsonrpc: '2.0', id, result });
           }
@@ -84,7 +84,7 @@ function writeJson(obj) {
  * @param {object} [params]
  * @param {number|string} [id]
  */
-async function dispatch(db, method, params, id) {
+async function dispatch(db, method, params, id, config) {
   switch (method) {
     case 'initialize':
       return {
@@ -107,7 +107,7 @@ async function dispatch(db, method, params, id) {
     case 'tools/call': {
       const name = params?.name;
       const args = params?.arguments ?? {};
-      const text = await invokeTool(db, name, args);
+      const text = await invokeTool(db, name, args, config);
       return {
         content: [{ type: 'text', text: typeof text === 'string' ? text : JSON.stringify(text, null, 2) }],
       };
@@ -128,7 +128,7 @@ async function dispatch(db, method, params, id) {
  * @param {object} args
  * @returns {Promise<object|string>}
  */
-async function invokeTool(db, name, args) {
+async function invokeTool(db, name, args, config) {
   const ctxNames = new Set(contextToolDefinitions.map((t) => t.name));
   const knNames  = new Set(knowledgeToolDefinitions.map((t) => t.name));
   const histNames = new Set(historyToolDefinitions.map((t) => t.name));
@@ -137,7 +137,7 @@ async function invokeTool(db, name, args) {
   if (ctxNames.has(name)) return handleContextTool(db, name, args);
   if (knNames.has(name)) return handleKnowledgeTool(db, name, args);
   if (histNames.has(name)) return handleHistoryTool(db, name, args);
-  if (actNames.has(name)) return handleActionTool(db, name, args);
+  if (actNames.has(name)) return handleActionTool(db, name, args, config);
 
   throw new Error(`Unknown tool: ${name}`);
 }
