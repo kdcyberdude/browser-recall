@@ -172,3 +172,98 @@ describe('regex escaping', () => {
     assert.ok(new RegExp(`^${escRe(v)}$`).test(v));
   });
 });
+
+describe('precondition headers (If-Match / Idempotency-Key)', () => {
+  const O = 'http://h';
+  const page = (v) => `<html><body><main><h1>Ann</h1><div id="actions" data-version="${v}"><button>Book</button></div></main></body></html>`;
+  const write = (headers) => ({
+    site: 'net', method: 'POST', url: `${O}/api/hiring/applications/632/interview`, kind: 'fetch',
+    headers: { 'content-type': 'application/json', ...headers }, body: '{"slot_id": 12}', status: 200, location: '',
+    resp_type: 'application/json', resp: '{"ok": true, "message": "Interview booked", "version": 4}',
+    referer: `${O}/hiring/applications/632`,
+  });
+  const rec = (headers) => ({ entries: [write(headers)], pages: [page(3)], pageUrls: [`${O}/hiring/applications/632`], landings: new Map() });
+
+  it('a card records If-Match as a precondition read from the page attribute; no header -> no precond key', () => {
+    const [c] = buildCards(rec({ 'if-match': '3' }));
+    assert.deepEqual(c.precond, [{ header: 'if-match', example: '3', from: 'page', path: '/hiring/applications/{application_id}', sel: '#actions[data-version]', attr: 'data-version' }]);
+    assert.match(renderCard(c), /^precondition: header If-Match = the record's current version <- page \/hiring\/applications\/\{application_id\} #actions\[data-version\] \(read fresh on replay unless you pass params\["If-Match"\]\)$/m);
+    const [plain] = buildCards(rec({}));
+    assert.equal('precond' in plain, false);
+    assert.equal(plain.id, c.id); // same endpoint, same card id
+    assert.doesNotMatch(renderCard(plain), /precondition/);
+  });
+
+  it('ETag of a GET, Idempotency-Key, unknown source; GET revalidation headers ignored', () => {
+    const r = rec({ 'if-match': 'W/"abc9"', 'idempotency-key': 'k1' });
+    r.validators = [{ url: `${O}/api/applications/632`, etag: 'W/"abc9"', last_modified: '' }];
+    const [c] = buildCards(r);
+    assert.deepEqual(c.precond.map((x) => [x.header, x.from, x.path]), [['if-match', 'etag', '/api/applications/{application_id}'], ['idempotency-key', 'new', undefined]]);
+    assert.match(renderCard(c), /If-Match = the record's current version <- ETag of GET \/api\/applications\/\{application_id\}/);
+    assert.match(renderCard(c), /Idempotency-Key = a new unique key per call \(generated on replay\)/);
+    const [u] = buildCards({ ...rec({ 'if-match': '77' }), pages: [] });
+    assert.match(renderCard(u), /If-Match = the record's current version \(source not recorded: read it and pass params\["If-Match"\]; e\.g\. '77'\)/);
+    const get = { ...write({ 'if-none-match': '"x"' }), method: 'GET', url: `${O}/api/x?q=1`, body: '' };
+    assert.equal('precond' in buildCards({ entries: [get], pages: [], landings: new Map() })[0], false);
+  });
+
+  /** A server with record versions: the write needs If-Match = the current version (428 without, 412 when stale). */
+  class VersionedPage {
+    constructor() { this.version = { 632: 7, 640: 2 }; this.sent = []; }
+    async url() { return O + '/hiring'; }
+    async goto() {}
+    async evaluate(fn, arg) {
+      const { FETCH_JS: F } = await import('../daemon/replay-page-js.js');
+      const { VALIDATOR_JS: V } = await import('../daemon/recall-replay.js');
+      if (fn === V) {
+        const id = arg.url.split('/').pop();
+        if (!(id in this.version)) return { status: 404, value: null };
+        assert.equal(arg.sel, '#actions[data-version]');
+        return { status: 200, value: String(this.version[id]) };
+      }
+      if (fn === F) {
+        this.sent.push(arg.headers);
+        const id = arg.url.split('/').at(-2);
+        const h = arg.headers['If-Match'];
+        const j = (status, o) => ({ status, redirected: false, url: arg.url, ctype: 'application/json', text: JSON.stringify(o), len: 0 });
+        if (h === undefined) return j(428, { ok: false, error: 'If-Match header with the current version is required' });
+        if (h !== String(this.version[id])) return j(412, { ok: false, error: 'Version conflict' });
+        this.version[id] += 1;
+        return j(200, { ok: true, message: 'Interview booked', version: this.version[id] });
+      }
+      throw new Error('no render');
+    }
+  }
+
+  it('replay reads the current version fresh (stale recorded 3 -> 7) and gets 200; a passed value is used as is', async () => {
+    const { replay } = await import('../daemon/recall-replay.js');
+    const [c] = buildCards(rec({ 'if-match': '3' }));
+    const pg = new VersionedPage();
+    let r = await replay(pg, c, { application_id: 632, slot_id: 12 });
+    assert.equal(r.status, 200);
+    assert.equal(r.ok, true);
+    assert.deepEqual(r.precond, { 'If-Match': '7' });
+    r = await replay(pg, c, { application_id: 632, slot_id: 13 }); // the version moved on: read again
+    assert.equal(r.status, 200);
+    assert.equal(pg.sent[1]['If-Match'], '8');
+    r = await replay(pg, c, { application_id: 640, slot_id: 14, 'If-Match': '1' }); // caller's (stale) value: no override
+    assert.equal(r.status, 412);
+    r = await replay(pg, c, { application_id: 640, slot_id: 14, if_match: 2 });
+    assert.equal(r.status, 200);
+  });
+
+  it('replay errors clearly (no request sent) when the version cannot be read or its source is unknown', async () => {
+    const { replay } = await import('../daemon/recall-replay.js');
+    const pg = new VersionedPage();
+    const [c] = buildCards(rec({ 'if-match': '3' }));
+    let r = await replay(pg, c, { application_id: 999, slot_id: 12 });
+    assert.equal(r.status, null);
+    assert.match(r.error, /could not read the current If-Match value \(GET \/hiring\/applications\/999 returned 404\); pass params\["If-Match"\] .*\(no request sent\)/);
+    const [u] = buildCards({ ...rec({ 'if-match': '3' }), pages: [] });
+    r = await replay(pg, u, { application_id: 632, slot_id: 12 });
+    assert.match(r.error, /needs header If-Match .* source was not recorded; pass params\["If-Match"\]/);
+    assert.equal(pg.sent.length, 0);
+    r = await replay(pg, u, { application_id: 632, slot_id: 12, 'If-Match': '7' });
+    assert.equal(r.status, 200);
+  });
+});

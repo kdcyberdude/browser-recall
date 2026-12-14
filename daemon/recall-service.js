@@ -12,6 +12,9 @@
  *       window at the current end of network_requests.
  *   record({ note?, store? })  build cards from the window's evidence (since the last bind/record), write them to a
  *       store, start a new window.
+ *   bind({ live: true }) makes the binding work like real use: every recall_lookup first records the page's traffic
+ *       so far into write_store, and write_store is read too, so a request the agent just made in the browser is a card
+ *       it can look up and replay in the same episode.
  */
 
 import { buildCards, renderCard, cardText, bm25Lookup } from '../knowledge/cards.js';
@@ -64,19 +67,22 @@ export class RecallService {
     return this.db.prepare(`SELECT id FROM target_sessions WHERE target_id = ? OR parent_target_id = ?`).all(targetId, targetId).map((r) => r.id);
   }
 
-  async bind(sess, { target_id = null, sites = null, stores = null, write_store = null, max_resp_get = null } = {}) {
+  async bind(sess, { target_id = null, sites = null, stores = null, write_store = null, max_resp_get = null, live = null } = {}) {
     const b = this._b(sess);
+    if (live !== null) b.live = !!live;
     if (max_resp_get) b.maxRespGet = max_resp_get;
     if (sites) b.sites = sites;
     if (stores) b.stores = stores;
     if (write_store) b.writeStore = write_store;
+    if (b.live && !b.stores.includes(b.writeStore)) b.stores = [...b.stores, b.writeStore]; // own recordings last: they win
     if (target_id) {
       const s = await this.tsm.waitForPageSession(target_id, 5000);
       if (!s) return { ok: false, error: `target ${target_id} is not attached (is the browser recorded by this daemon?)` };
       b.targetId = target_id;
     }
     b.mark = this._maxRequestId();
-    return { ok: true, target_id: b.targetId, stores: b.stores, write_store: b.writeStore, mark: b.mark };
+    return { ok: true, target_id: b.targetId, stores: b.stores, write_store: b.writeStore, mark: b.mark, live: !!b.live,
+      ...(b.live ? { live_version: "episode-v1" } : {}) };
   }
 
   async record(sess, { note = '', store = null } = {}) {
@@ -170,7 +176,8 @@ export class RecallService {
     const r = await replay(page, card, params || {}, origin, keep, b.maxRespGet);
     if (!r.ok) this.stats.replay_failures += 1;
     if (r.error) return `error: ${r.error}`;
-    return `status: ${str(r.status)}  check_passed: ${r.ok === null ? 'unverified' : str(r.ok)}  final_url: ${r.url}  csrf_refreshed: ${str(r.csrf_refreshed)}\n`
+    const pre = r.precond ? Object.entries(r.precond).map(([h, v]) => `  ${h}: ${v}`).join('') : '';
+    return `status: ${str(r.status)}  check_passed: ${r.ok === null ? 'unverified' : str(r.ok)}  final_url: ${r.url}  csrf_refreshed: ${str(r.csrf_refreshed)}${pre}\n`
       + `response: ${r.response}`;
   }
 
@@ -179,6 +186,9 @@ export class RecallService {
     try {
       if (name === 'recall_lookup') {
         if (args.site === undefined) return "error: missing argument 'site'";
+        const b = this._b(sess);
+        // Index observed traffic before searching it. A query must not label the requests it retrieves.
+        if (b.live && b.targetId) await this.record(sess);
         return this.lookup(sess, args);
       }
       if (name === 'recall_replay') {

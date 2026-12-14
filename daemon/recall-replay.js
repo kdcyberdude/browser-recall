@@ -7,8 +7,9 @@
  * evaluate(fnSource, arg) (see CdpPage).
  */
 
+import { randomUUID } from 'node:crypto';
 import { TOKEN_JS, FORM_JS, FETCH_JS, RENDER_JS, CSP } from './replay-page-js.js';
-import { notices, patternRe, HIDDEN_ATTR } from '../knowledge/cards.js';
+import { notices, patternRe, HIDDEN_ATTR, headerName } from '../knowledge/cards.js';
 import { htmlUnescape, quoteAll, urlencode, urlsplit, pyDumps, pyRepr, pyListRepr, pySorted } from '../knowledge/pyfmt.js';
 
 export const MAX_RESP = 800;
@@ -188,6 +189,46 @@ function coerce(v, typ, bodyType) {
   } catch { return v; }
 }
 
+// A precondition header's current value, read fresh in the page (its cookies): a response header of a GET, a field of
+// a GET's JSON, or an attribute of an element on a page.
+export const VALIDATOR_JS = `async ({url, from, sel, attr, key}) => {
+  const r = await fetch(url, {credentials: 'same-origin', cache: 'no-store'});
+  if (!r.ok) return {status: r.status, value: null};
+  if (from === 'etag' || from === 'last-modified') return {status: r.status, value: r.headers.get(from)};
+  const t = await r.text();
+  if (from === 'json') {
+    try { const v = JSON.parse(t)[key]; return {status: r.status, value: v === undefined || v === null ? null : String(v)}; }
+    catch (e) { return {status: r.status, value: null}; }
+  }
+  const el = new DOMParser().parseFromString(t, 'text/html').querySelector(sel);
+  return {status: r.status, value: el ? el.getAttribute(attr) : null};
+}`;
+
+/** The headers card.precond asks for: passed by the caller, else read fresh / generated. -> { headers } | { error } */
+async function precondHeaders(page, card, origin, pathVals, passed) {
+  const headers = {};
+  for (const x of card.precond || []) {
+    const h = headerName(x.header);
+    let v = passed[x.header];
+    const fmt = (s) => (x.fmt && !/^(W\/)?"/.test(s) ? x.fmt.replace('{}', s) : s);
+    if (v !== undefined) { headers[h] = fmt(v); continue; }
+    if (x.from === 'new') { headers[h] = randomUUID(); continue; }
+    if (x.from === 'literal') { headers[h] = x.example; continue; }
+    const ask = `pass params["${h}"] with the record's current value from a fresh read`;
+    if (!x.from) return { error: `this write needs header ${h} (the record's current version) and its source was not recorded; ${ask} (no request sent)` };
+    const path = x.path.replace(/\{([^}]+)\}/g, (m, n) => (n in pathVals ? quoteAll(String(pathVals[n])) : m));
+    if (path.includes('{')) return { error: `cannot read ${h} for this record (${x.path}); ${ask} (no request sent)` };
+    let r = null;
+    try { r = await page.evaluate(VALIDATOR_JS, { url: origin + path, from: x.from, sel: x.sel, attr: x.attr, key: x.key }); } catch { /* below */ }
+    if (!r || !r.value) {
+      const why = !r ? 'read failed' : r.status >= 400 ? `GET ${path} returned ${r.status}` : `no ${x.sel ?? x.key ?? x.from} on ${path}`;
+      return { error: `could not read the current ${h} value (${why}); ${ask} (no request sent)` };
+    }
+    headers[h] = fmt(r.value);
+  }
+  return { headers };
+}
+
 async function token(page, card) {
   try { return await page.evaluate(TOKEN_JS, [card.csrf.from, card.csrf.field]); } catch { return null; }
 }
@@ -209,7 +250,10 @@ async function _replay(page, card, params, origin, keepIds, maxRespGet) {
   const byName = new Map(card.params.map((p) => [p.name, p]));
   const bySlot = new Map(card.params.filter((p) => p.slot).map((p) => [p.slot, p]));
   const vals = {}; const extra = [];
+  const pre = new Set((card.precond || []).map((x) => x.header)); const passed = {};
   for (const [k, v] of Object.entries(params || {})) {
+    const hk = k.toLowerCase().replaceAll('_', '-');
+    if (pre.has(hk) && !byName.has(k) && v !== null && v !== undefined && v !== '') { passed[hk] = String(v); continue; }
     const p = byName.get(k) ?? bySlot.get(k);
     if (!p) {
       if (isGet) { extra.push([k, v === null || v === undefined ? '' : String(v)]); continue; }
@@ -261,6 +305,15 @@ async function _replay(page, card, params, origin, keepIds, maxRespGet) {
     await page.goto(origin + '/');
   }
 
+  let sentPre = null;
+  if (card.precond) {
+    const pathVals = Object.fromEntries(card.params.filter((p) => p.source === 'path').map((p) => [p.name, vals[p.name]]));
+    const got = await precondHeaders(page, card, origin, pathVals, passed);
+    if (got.error) return { status: null, ok: false, error: got.error };
+    Object.assign(headers, got.headers);
+    sentPre = got.headers;
+  }
+
   const rest = card.params.filter((p) => p.source === 'form' && !(p.name in bodyFields)).map((p) => p.name);
   if (rest.length && card.body_type === 'form' && !isGet) {
     try {
@@ -310,7 +363,7 @@ async function _replay(page, card, params, origin, keepIds, maxRespGet) {
   const limit = isGet ? maxRespGet : MAX_RESP;
   const head = notes.length ? 'notice: ' + notes.map(([t, e]) => (e && !t.toLowerCase().startsWith('error') ? 'error: ' + t : t)).join(' / ') + '\n' : '';
   return {
-    status: r.status, ok, url: r.url, csrf_refreshed: refreshed,
+    status: r.status, ok, url: r.url, csrf_refreshed: refreshed, ...(sentPre ? { precond: sentPre } : {}),
     response: head + clip(text, limit, isGet, Math.max(0, (r.len ?? 0) - r.text.length)), error: null,
   };
 }

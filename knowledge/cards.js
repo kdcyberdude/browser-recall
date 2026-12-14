@@ -17,6 +17,9 @@ import {
 } from './pyfmt.js';
 
 export const CSRF_RE = /csrf|xsrf|authenticity|form_key|^_token$/i;
+/** Request-specific headers a write needs fresh per call (optimistic concurrency, idempotency). */
+export const PRECOND_RE = /^(if-match|if-none-match|if-unmodified-since|(x-)?idempotency-key)$/i;
+const VERSION_NAME_RE = /version|etag|revision|^data-rev$|lock/i;
 export const ID_RE = /^(\d+|(?=.*\d)[0-9a-f]{8,}|[0-9a-f-]{36})$/i;
 export const MAX_CARD_CHARS = 1200;
 const ID_NAME_RE = /(^|[_\-.])ids?$/i;
@@ -257,6 +260,51 @@ function noticeTemplate(msg, params) {
   return msg;
 }
 
+/** `If-Match: "3"` / `W/"3"` -> ['3', '"{}"'] (core value, format; format null when the header is the bare value). */
+function validatorCore(v) {
+  const core = v.replace(/^W\//, '').replace(/^"(.*)"$/, '$1');
+  return [core, core && core !== v ? v.replace(core, '{}') : null];
+}
+
+/**
+ * Where a precondition header's recorded value came from (card.precond entry): a page attribute holding the record's
+ * version (data-version on the referring page first), the ETag / Last-Modified of a GET, a version field of a GET's
+ * JSON, a fresh key per call (Idempotency-Key), the literal `*`, or unknown (from: null). Paths are templated with
+ * the request's path params so replay can read the same record's current value.
+ */
+function precondSource(h, v, { pages, pageUrls, validators, gets, referer, tpl }) {
+  const out = { header: h, example: v };
+  if (/idempotency-key$/.test(h)) return { ...out, from: 'new' };
+  if (v.trim() === '*') return { ...out, from: 'literal' };
+  const [core, fmt] = validatorCore(v.trim());
+  if (!core) return { ...out, from: null };
+  for (const x of [...validators].reverse()) {
+    const hit = h === 'if-unmodified-since' ? x.last_modified === v : x.etag && validatorCore(x.etag)[0] === core;
+    if (hit) return { ...out, from: h === 'if-unmodified-since' ? 'last-modified' : 'etag', path: tpl(urlsplit(x.url).path) };
+  }
+  if (h === 'if-unmodified-since') return { ...out, from: null };
+  const order = pages.map((html, i) => [html, urlsplit(pageUrls[i] || '').path]).filter(([html]) => html).reverse();
+  order.sort((a, b) => (b[1] === referer) - (a[1] === referer)); // the referring page first, then the latest
+  for (const [html, path] of order) {
+    if (!path) continue;
+    for (const m of html.matchAll(/<([a-zA-Z][\w-]*)\b((?:[^>"']|"[^"]*"|'[^']*')*)>/g)) {
+      const a = parseAttrs(m[2]);
+      const attr = Object.keys(a).find((k) => VERSION_NAME_RE.test(k) && a[k] !== null && validatorCore(a[k].trim())[0] === core);
+      if (!attr) continue;
+      const sel = (a.id && /^[A-Za-z][\w-]*$/.test(a.id) ? '#' + a.id : m[1].toLowerCase()) + `[${attr}]`;
+      return { ...out, from: 'page', path: tpl(path), sel, attr, ...(fmt ? { fmt } : {}) };
+    }
+  }
+  for (const g of [...gets].reverse()) {
+    let rj;
+    try { rj = JSON.parse(g.e.resp); } catch { continue; }
+    if (!rj || typeof rj !== 'object' || Array.isArray(rj)) continue;
+    const key = Object.keys(rj).find((k) => VERSION_NAME_RE.test(k) && ['string', 'number'].includes(typeof rj[k]) && String(rj[k]) === core);
+    if (key) return { ...out, from: 'json', path: tpl(g.u.path), key, ...(fmt ? { fmt } : {}) };
+  }
+  return { ...out, from: null };
+}
+
 /**
  * Turn recorded entries into endpoint cards (slot-less inference, as in real use; recorder.py build_cards with
  * slot_hints=False).
@@ -264,7 +312,7 @@ function noticeTemplate(msg, params) {
  *           cookies: object, note?: string }} rec
  * @returns {object[]}
  */
-export function buildCards({ entries, pages, pageUrls = [], landings, cookies = {}, note = '' }) {
+export function buildCards({ entries, pages, pageUrls = [], landings, cookies = {}, note = '', validators = [] }) {
   const byVal = Object.create(null); // slot hints off (real use has no task slots)
   const scans = pages.filter(Boolean).map(scanControls);
   // a filter page echoing its own query (?milestone=v2.1 selecting v2.1) is not a prefilled value
@@ -335,6 +383,14 @@ export function buildCards({ entries, pages, pageUrls = [], landings, cookies = 
       if (CSRF_RE.test(h) && csrf === null) csrf = { in: 'header', field: h, from: csrfSource(pages, h, v, cookies) };
     }
     const valsBy = Object.assign(Object.create(null), Object.fromEntries([...byPos.values()]), byVal);
+    const precond = [];
+    if (e.method !== 'GET' && e.method !== 'HEAD') { // on a GET these are the browser's own cache revalidation
+      const gets = parsed.filter((g) => g.e.method === 'GET' && g.e.resp);
+      const tpl = (p) => templ(p, valsBy, byPos);
+      for (const [h, v] of Object.entries(e.headers)) {
+        if (PRECOND_RE.test(h)) precond.push(precondSource(h, v, { pages, pageUrls, validators, gets, referer: urlsplit(e.referer || '').path, tpl }));
+      }
+    }
     const success = { status: e.status };
     if (e.location) {
       success.redirect = templ(urlsplit(e.location).path, valsBy, byPos);
@@ -364,7 +420,7 @@ export function buildCards({ entries, pages, pageUrls = [], landings, cookies = 
     }
     cards.set(cid, { // like a Python dict, re-setting a key keeps its first position (latest value wins)
       id: cid, site: e.site, method: e.method, url_pattern: pattern, origin: `${u.scheme}://${u.netloc}`,
-      body_type: x.bodyType, params, csrf, effect, success, page: ref,
+      body_type: x.bodyType, params, csrf, effect, success, page: ref, ...(precond.length ? { precond } : {}),
     });
   }
   for (const c of cards.values()) mark(c, values.get(c.id), prefilled, forms);
@@ -421,11 +477,32 @@ export function renderCard(c) {
   const lines = [`card ${c.id}: ${c.method} ${c.url_pattern}` + (c.body_type ? ` (${c.body_type} body)` : ''),
     'params: ' + (ps.length ? ps.join('; ') : 'none')];
   if (c.csrf) lines.push(`csrf: ${c.csrf.in} ${c.csrf.field} <- ${c.csrf.from} (auto-refreshed on replay)`);
+  for (const x of c.precond || []) lines.push(precondLine(x));
   lines.push(`effect: ${c.effect}`);
   lines.push('check: ' + pyDumps(c.success, { compact: true }));
   const s = lines.join('\n');
   const cps = Array.from(s);
   return cps.length <= MAX_CARD_CHARS ? s : cps.slice(0, MAX_CARD_CHARS - 1).join('') + '…';
+}
+
+/** If-Match -> "If-Match" (header names are recorded lowercase). */
+export function headerName(h) {
+  return h.split('-').map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join('-');
+}
+
+function precondLine(x) {
+  const h = headerName(x.header);
+  const what = x.header === 'if-unmodified-since' ? "the record's last-modified time" : "the record's current version";
+  const pass = `params["${h}"]`;
+  let src;
+  if (x.from === 'new') return `precondition: header ${h} = a new unique key per call (generated on replay)`;
+  if (x.from === 'literal') return `precondition: header ${h} = ${pyRepr(x.example)} (sent as recorded)`;
+  if (x.from === 'page') src = `page ${x.path} ${x.sel}`;
+  else if (x.from === 'etag') src = `ETag of GET ${x.path}`;
+  else if (x.from === 'last-modified') src = `Last-Modified of GET ${x.path}`;
+  else if (x.from === 'json') src = `"${x.key}" of GET ${x.path}`;
+  else return `precondition: header ${h} = ${what} (source not recorded: read it and pass ${pass}; e.g. ${pyRepr(x.example)})`;
+  return `precondition: header ${h} = ${what} <- ${src} (read fresh on replay unless you pass ${pass})`;
 }
 
 export function tokens(s) {

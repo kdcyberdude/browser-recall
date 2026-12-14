@@ -4,7 +4,7 @@
  * Reads one recording window out of recall.db's raw evidence tables and turns it into the recorder input that
  * cards.js buildCards expects: entries (API calls, form posts, query GETs), pages (HTML of document GETs, for CSRF
  * sources, select options and slug links), pageUrls (their URLs) and landings (the notice shown on the page a form
- * POST redirected to).
+ * POST redirected to), plus validators (the ETag / Last-Modified of GETs, a source for If-Match style headers).
  */
 
 import { urlsplit } from './pyfmt.js';
@@ -28,7 +28,7 @@ export function readRecording(db, { targetSessionIds, afterRequestId = 0, upToRe
     if (Object.keys(byNetloc).length) return byNetloc[netloc] ?? null;
     return url.startsWith('http') ? netloc : null;
   };
-  if (!targetSessionIds.length) return { entries: [], pages: [], pageUrls: [], landings: new Map() };
+  if (!targetSessionIds.length) return { entries: [], pages: [], pageUrls: [], landings: new Map(), validators: [] };
   const rows = db.prepare(`
     SELECT nr.id, nr.target_session_id, nr.cdp_request_id, nr.url, nr.method, nr.resource_type,
            nr.request_headers, nr.request_body,
@@ -42,7 +42,7 @@ export function readRecording(db, { targetSessionIds, afterRequestId = 0, upToRe
     ORDER BY nr.id
   `).all(...targetSessionIds, afterRequestId, upToRequestId);
 
-  const entries = [], pages = [], pageUrls = [], landings = new Map();
+  const entries = [], pages = [], pageUrls = [], landings = new Map(), validators = [];
   const lastHop = new Map(); // `${target_session_id}:${cdp_request_id}` -> previous hop row (redirect chain)
   for (const r of rows) {
     const site = siteOf(r.url);
@@ -60,6 +60,9 @@ export function readRecording(db, { targetSessionIds, afterRequestId = 0, upToRe
       if (msg) landings.set(`${src.method} ${src.url}`, [err ? 'error' : 'ok', msg]);
     }
     if (kind === 'document' && method === 'GET') { pages.push(text); pageUrls.push(r.url); }
+    if (method === 'GET' && (respHeaders.etag || respHeaders['last-modified'])) {
+      validators.push({ url: r.url, etag: respHeaders.etag || '', last_modified: respHeaders['last-modified'] || '' });
+    }
     const keep = kind === 'xhr' || kind === 'fetch' || (kind === 'document' && (method !== 'GET' || urlsplit(r.url).query));
     if (!keep) continue;
     const headers = lower(parseJson(r.request_headers));
@@ -69,5 +72,5 @@ export function readRecording(db, { targetSessionIds, afterRequestId = 0, upToRe
       resp: kind !== 'document' ? text.slice(0, 2000) : '', referer: headers.referer || '', requestId: r.id,
     });
   }
-  return { entries, pages: pages.slice(-60), pageUrls: pageUrls.slice(-60), landings };
+  return { entries, pages: pages.slice(-60), pageUrls: pageUrls.slice(-60), landings, validators: validators.slice(-200) };
 }
