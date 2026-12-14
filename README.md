@@ -1,6 +1,12 @@
-# Recall
+# Browser Recall
 
-A local browser activity recorder daemon — captures everything your browser does into a queryable SQLite database.
+A local browser activity recorder and API-replay daemon — observes the authenticated requests your browser already makes (storing zero cookies, passwords, or auth tokens) so AI agents can replay endpoints directly in milliseconds instead of clicking through the DOM.
+
+[![Watch the Browser Recall Live Product Film (01:54)](https://huggingface.co/spaces/kdcyberdude/dejaweb/resolve/main/live-film-cover.jpg)](https://huggingface.co/spaces/kdcyberdude/dejaweb/resolve/main/BrowserRecall-Live-Film.mp4)
+
+> **▶ [Watch the Live Product Film (01:54)](https://huggingface.co/spaces/kdcyberdude/dejaweb/resolve/main/BrowserRecall-Live-Film.mp4)** · **[Case-Study Film (02:52)](https://huggingface.co/spaces/kdcyberdude/dejaweb/resolve/main/DejaWeb.mp4)** · **[Read the DéjàWeb / Halo GRPO Study ↗](https://huggingface.co/spaces/kdcyberdude/dejaweb)**
+>
+> *Post-training Inkling 2 Mini with Halo offline GRPO cut browser UI actions in half while raising clean solve rate across RecallBench held-out workflows.*
 
 ## What Recall Does
 
