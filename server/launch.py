@@ -1,7 +1,6 @@
 """Start the Browser Recall Server for autostart (systemd / launchd / Windows Task Scheduler).
 
 Same as `python server.py`, plus:
-  * BROWSER_RECALL_DIR points at this checkout (the shared page JS lives in daemon/replay-page-js.json);
   * with --log (used by autostart), stdout/stderr go to ~/.local/share/browser-recall/server.log
     (rotated at 5 MB), which also keeps `pythonw.exe` on Windows from failing on a missing console.
 """
@@ -13,7 +12,6 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-os.environ.setdefault("BROWSER_RECALL_DIR", str(HERE.parent))
 
 if "--log" in sys.argv:
     sys.argv.remove("--log")

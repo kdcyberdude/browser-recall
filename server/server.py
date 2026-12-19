@@ -32,8 +32,8 @@ from openai import AsyncOpenAI
 
 import capture
 import providers
-from recall_agent.harness.cdp_recorder import CDPRecorder
-from recall_agent.harness.recall_mcp import RECALL_PROMPT_NOTE, RecallService, tool_defs as recall_tool_defs
+from browser_recall.recorder import CDPRecorder
+from browser_recall.mcp_tools import RECALL_PROMPT_NOTE, RecallService, tool_defs as recall_tool_defs
 
 MAX_TURNS = int(os.environ.get("RECALL_MAX_TURNS", "25"))
 MAX_TOKENS = int(os.environ["RECALL_MAX_TOKENS"]) if os.environ.get("RECALL_MAX_TOKENS") else None

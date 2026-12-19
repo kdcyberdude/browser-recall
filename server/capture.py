@@ -1,10 +1,10 @@
-"""Thin wrapper around the unified SQLite capture store (`recall_agent.harness.recall_store`)."""
+"""Thin wrapper around the unified SQLite capture store (`browser_recall.store`)."""
 from __future__ import annotations
 
 import json
 import sys
 
-from recall_agent.harness.recall_store import DEFAULT_PATH, SCHEMA, Store
+from browser_recall.store import DEFAULT_PATH, SCHEMA, Store
 
 __all__ = ["DEFAULT_PATH", "SCHEMA", "Store"]
 

@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Awaitable, Callable
 from urllib.parse import urlencode, urljoin, urlsplit
 
-from .recall_store import Store
+from .store import Store
 
 PROTOCOL_VERSION = "2025-03-26"
 
