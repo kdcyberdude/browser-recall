@@ -48,10 +48,22 @@ fi
 echo "uv $(uv --version | awk '{print $2}')"
 
 # ------------------------------------------------------------------------------------------------ 2. code
-stop_server() {
+UNIT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$BR_SERVICE_NAME.service"
+PLIST_FILE="$HOME/Library/LaunchAgents/$LABEL.plist"
+ours() {  # ours FILE: true if FILE is absent or was written by this installer for this BR_HOME
+  [ ! -e "$1" ] || grep -qF "$BR_HOME/server/launch.py" "$1"
+}
+if [ -z "${BR_NO_AUTOSTART:-}" ]; then
+  for f in "$UNIT_FILE" "$PLIST_FILE"; do
+    ours "$f" || die "$f already exists and was not created by this installer for $BR_HOME.
+  Remove it, or install under another name: BR_SERVICE_NAME=browser-recall-2 (and BR_PORT=8766 if it uses 8765)."
+  done
+fi
+
+stop_server() {  # only stops an autostart entry that this installer created
   if [ "$OS" = Darwin ]; then
-    launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
-  elif have systemctl; then
+    if [ -f "$PLIST_FILE" ] && ours "$PLIST_FILE"; then launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true; fi
+  elif have systemctl && [ -f "$UNIT_FILE" ] && ours "$UNIT_FILE"; then
     systemctl --user stop "$BR_SERVICE_NAME.service" >/dev/null 2>&1 || true
   fi
   [ -f "$BR_HOME/server.pid" ] && kill "$(cat "$BR_HOME/server.pid")" >/dev/null 2>&1 || true
@@ -117,7 +129,7 @@ if [ -n "${BR_NO_AUTOSTART:-}" ]; then
   start_detached; AUTOSTART="none (started once)"; KIND=none
 elif [ "$OS" = Darwin ]; then
   step "Adding a LaunchAgent so the server starts at login"
-  PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+  PLIST="$PLIST_FILE"
   mkdir -p "$(dirname "$PLIST")"
   {
     echo '<?xml version="1.0" encoding="UTF-8"?>'
@@ -141,7 +153,7 @@ elif [ "$OS" = Darwin ]; then
   AUTOSTART="LaunchAgent $PLIST"; KIND=launchd
 elif have systemctl && systemctl --user show-environment >/dev/null 2>&1; then
   step "Adding a systemd user service so the server starts at login"
-  UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$BR_SERVICE_NAME.service"
+  UNIT="$UNIT_FILE"
   mkdir -p "$(dirname "$UNIT")"
   {
     echo "[Unit]"

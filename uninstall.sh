@@ -15,16 +15,22 @@ if [ -x "$BR_HOME/server/.venv/bin/python" ] && [ -f "$BR_HOME/server/cli.py" ];
   "$BR_HOME/server/.venv/bin/python" "$BR_HOME/server/cli.py" mcp uninstall
 fi
 
+ours() { [ -f "$1" ] && grep -qF "$BR_HOME/server/launch.py" "$1"; }  # only touch entries this installer wrote
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$BR_SERVICE_NAME.service"
+DESK="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/$BR_SERVICE_NAME.desktop"
 if [ "$(uname -s)" = Darwin ]; then
-  launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || launchctl unload "$HOME/Library/LaunchAgents/$LABEL.plist" >/dev/null 2>&1
-  rm -f "$HOME/Library/LaunchAgents/$LABEL.plist"
+  if ours "$PLIST"; then
+    launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || launchctl unload "$PLIST" >/dev/null 2>&1
+    rm -f "$PLIST"
+  fi
 else
-  if command -v systemctl >/dev/null 2>&1; then
+  if ours "$UNIT" && command -v systemctl >/dev/null 2>&1; then
     systemctl --user disable --now "$BR_SERVICE_NAME.service" >/dev/null 2>&1
-    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$BR_SERVICE_NAME.service"
+    rm -f "$UNIT"
     systemctl --user daemon-reload >/dev/null 2>&1
   fi
-  rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/$BR_SERVICE_NAME.desktop"
+  ours "$DESK" && rm -f "$DESK"
 fi
 [ -f "$BR_HOME/server.pid" ] && kill "$(cat "$BR_HOME/server.pid")" >/dev/null 2>&1
 pkill -f "$BR_HOME/server/launch.py" >/dev/null 2>&1

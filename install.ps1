@@ -39,8 +39,18 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
 Write-Host (uv --version)
 
 # ---------------------------------------------------------------------------------------------- 2. code
+# A task with our name that runs something else is not ours: never stop, replace or remove it.
+function Test-OurTask {
+    $t = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if (-not $t) { return $null }
+    return [bool](($t.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' ').Contains((Join-Path $BrHome 'server\launch.py'))
+}
+if (-not $env:BR_NO_AUTOSTART -and (Test-OurTask) -eq $false) {
+    throw "Task Scheduler already has a task '$TaskName' that was not created by this installer for $BrHome. Remove it, or set BR_SERVICE_NAME=browser-recall-2 (and BR_PORT=8766 if it uses 8765)."
+}
+
 function Stop-Server {
-    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if (Test-OurTask) { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue }
     $pat = [regex]::Escape((Join-Path $BrHome 'server\launch.py'))
     Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -and $_.CommandLine -match $pat } |
