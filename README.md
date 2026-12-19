@@ -68,11 +68,29 @@ Installer options are environment variables: `BR_PORT=8800`, `BR_REF=<branch>`, 
 | Folder | What it is |
 |---|---|
 | `extension/` | Recall Extension (MV3, plain JS, no build step) |
-| `server/` | Recall Server (Python, FastAPI) + `recall_agent.harness` (CDP recorder, Recall DB store, MCP tools) + `cli.py`, `mcp_install.py`, `mcp_stdio.py` |
-| `daemon/`, `mcp/`, `knowledge/`, `storage/`, … | Original Node.js recorder daemon and its stdio MCP server, documented below. Not installed by default; the Recall Server replaces it and only reads `daemon/replay-page-js.json` |
+| `server/browser_recall/` | Python package with the core: `store` (Recall DB), `recorder` (CDP recorder), `mcp_tools` (MCP `query`/`request`), `snapshot`, `page_js` (+ `replay-page-js.json`) |
+| `server/` | Recall Server app (`server.py`, `providers.py`, `privacy.py`, `capture.py`), `cli.py`, `mcp_install.py`, `mcp_stdio.py`, tests |
+| `extension/docs/` | Extension UX notes and screenshots |
+| `daemon/`, `mcp/`, `knowledge/`, `storage/`, … | Node.js recorder daemon and its stdio MCP server, documented below. Not installed by the installer (the Recall Server replaces it for users); Halo's eval harness still launches it for the `browser_recall` backend |
 | `install.sh`, `install.ps1`, `uninstall.*` | Installers |
 
-`extension/` and `server/` are synced from the Halo workspace with `scripts/sync-from-halo.sh`.
+### Development and Halo
+
+This repository is the only home of Browser Recall: Recall Server, Recall DB, Recall Extension, the Node daemon and both
+MCP servers. Halo (training and evaluation) uses it as a dependency instead of keeping copies:
+
+- Halo's `recall_agent` depends on the `browser-recall` Python package (`server/`, pinned to a commit), and its
+  `recall_agent.harness.{recall_store,cdp_recorder,recall_mcp}` modules are aliases of
+  `browser_recall.{store,recorder,mcp_tools}`, so RL/eval runs record and replay with exactly the code users run.
+- Halo's eval harness launches the Node daemon from a browser-recall checkout (`$BROWSER_RECALL_DIR`).
+
+```bash
+cd server && uv sync --group dev && uv run pytest -q   # unit + e2e (headless Chromium with the unpacked extension)
+uv run python server.py                                # run the Recall Server from the checkout
+```
+
+After changing `server/browser_recall/`, bump the pinned commit in Halo's `recall_agent/pyproject.toml`
+(`uv lock --upgrade-package browser-recall`).
 
 ## What Recall Does
 
@@ -161,7 +179,7 @@ target, a site-name→origin map and card stores), `recall/record {note}` (build
 the last bind/record into `recall_cards`), `recall/cards`, `recall/stats`. Cards are built by `knowledge/cards.js`
 (a port of the Python agent harness recorder; `test/recall-cards.test.js` checks byte parity against golden
 fixtures) from `network_requests`/`network_responses` via `knowledge/card-source.js`; replay is
-`daemon/recall-replay.js` with the in-page JS in `daemon/replay-page-js.json` (the one source, also loaded by the harness; edit there).
+`daemon/recall-replay.js` with the in-page JS in `server/browser_recall/replay-page-js.json` (the one source, also loaded by the Python package and Halo's harness; edit there).
 
 ## Features
 

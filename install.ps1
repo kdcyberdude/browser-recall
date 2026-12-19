@@ -107,7 +107,7 @@ finally { Pop-Location }
 
 # ---------------------------------------------------------------------------------------------- 5. autostart
 # Environment for the server: persisted as user variables only when they differ from the defaults.
-# (launch.py sets BROWSER_RECALL_DIR itself; -X utf8 because Windows Python defaults to the ANSI code page.)
+# (-X utf8 because Windows Python defaults to the ANSI code page.)
 $env:BRIDGE_PORT = $Port
 if ($Port -ne '8765') { [Environment]::SetEnvironmentVariable('BRIDGE_PORT', $Port, 'User') }
 else { [Environment]::SetEnvironmentVariable('BRIDGE_PORT', $null, 'User') }

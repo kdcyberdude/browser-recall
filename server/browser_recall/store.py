@@ -1,6 +1,6 @@
 """Unified full-fidelity Browser Recall capture store (SQLite).
 
-Used by both the live extension bridge (`demo/bridge`) and the eval/training harness (`recall_agent`).
+Used by both the Recall Server (`server/`) and Halo's eval/training harness (`recall_agent`).
 Phase 1: everything is stored unredacted — requests (full headers, cookies, bodies, responses, sizes),
 user/agent DOM events (navigate, click with row context, input final values, submit, select), page HTML,
 and the live cookie jar.

@@ -35,8 +35,8 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 import websockets
 
-from .browser import MAX_HEADER, MAX_OPTIONS, render_snapshot
-from .recall_store import Store, should_record
+from .snapshot import MAX_HEADER, MAX_OPTIONS, render_snapshot
+from .store import Store, should_record
 
 MAX_BODY_CHARS = 5_000_000
 
@@ -160,8 +160,8 @@ EVENT_SCRIPT = r"""(() => {
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', nav); else nav();
 })();"""
 
-# Compact DOM snapshot script (same output shape as recall_agent.harness.browser._SNAP_JS)
-from .browser import _SNAPSHOT_JS as SNAP_JS
+# Compact DOM snapshot script (browser_recall.snapshot, also used by Halo's eval harness)
+from .snapshot import _SNAPSHOT_JS as SNAP_JS
 
 
 def _lower_headers(h: dict | None) -> dict[str, str]:

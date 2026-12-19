@@ -5,8 +5,8 @@ import asyncio
 import json
 from pathlib import Path
 
-from recall_agent.harness.recall_mcp import RecallService, json_outline, reduce_html
-from recall_agent.harness.recall_store import Store
+from browser_recall.mcp_tools import RecallService, json_outline, reduce_html
+from browser_recall.store import Store
 
 
 def test_store_dedupe_and_static_filter(tmp_path: Path):
@@ -129,7 +129,7 @@ def test_anthropic_client_message_translation(monkeypatch):
 
 
 def test_cdp_approval_mode_never_retries_on_cancel_or_stacks(tmp_path: Path, monkeypatch):
-    from recall_agent.harness import cdp_recorder
+    from browser_recall import recorder as cdp_recorder
 
     st = Store(tmp_path / "c.db")
     rec = cdp_recorder.CDPRecorder(st)
@@ -270,7 +270,7 @@ def test_bridge_context_window_trimming():
 
 def test_streaming_video_filter_and_incognito_toggle(tmp_path: Path):
     import providers as bridge_providers
-    from recall_agent.harness.cdp_recorder import CDPRecorder
+    from browser_recall.recorder import CDPRecorder
 
     # 1. Streaming video manifests/segments are filtered alongside .mp4/.webm
     st = Store(tmp_path / "vid.db")
@@ -463,7 +463,7 @@ def test_server_multiturn_followup_memory_and_fallback(tmp_path: Path, monkeypat
 
 def test_recording_pause_blocks_all_db_writes_and_persists(tmp_path: Path):
     import providers as bridge_providers
-    from recall_agent.harness.cdp_recorder import CDPRecorder
+    from browser_recall.recorder import CDPRecorder
 
     # 1. Settings persists recording_paused (default False)
     s_path = tmp_path / "settings.json"

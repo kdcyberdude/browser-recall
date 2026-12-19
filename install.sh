@@ -112,7 +112,7 @@ else
 fi
 
 # ------------------------------------------------------------------------------------------------ 5. autostart
-ENV_VARS=(BROWSER_RECALL_DIR="$BR_HOME" BRIDGE_PORT="$BR_PORT")
+ENV_VARS=(BRIDGE_PORT="$BR_PORT")
 for v in BROWSER_RECALL_DB BROWSER_RECALL_SETTINGS BROWSER_RECALL_CACHE BROWSER_RECALL_LOG CDP_ENDPOINT; do
   [ -n "${!v:-}" ] && ENV_VARS+=("$v=${!v}")
 done
