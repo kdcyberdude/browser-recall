@@ -28,8 +28,20 @@ from pathlib import Path
 LIVE_RECALL_VERSION = "episode-v1"
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _BUNDLED_RECALL = _PROJECT_ROOT / "browser-recall"
-BROWSER_RECALL = Path(os.environ.get("BROWSER_RECALL_DIR") or (
-    _BUNDLED_RECALL if _BUNDLED_RECALL.exists() else _PROJECT_ROOT.parent / "browser-recall"))
+
+
+def _find_browser_recall() -> Path:
+    """$BROWSER_RECALL_DIR, else the first checkout holding daemon/replay-page-js.json: inside the project, the project
+    itself (this package vendored as browser-recall/server/recall_agent), or beside the project."""
+    if os.environ.get("BROWSER_RECALL_DIR"):
+        return Path(os.environ["BROWSER_RECALL_DIR"])
+    for cand in (_BUNDLED_RECALL, _PROJECT_ROOT, _PROJECT_ROOT.parent / "browser-recall"):
+        if (cand / "daemon" / "replay-page-js.json").is_file():
+            return cand
+    return _BUNDLED_RECALL if _BUNDLED_RECALL.exists() else _PROJECT_ROOT.parent / "browser-recall"
+
+
+BROWSER_RECALL = _find_browser_recall()
 
 
 @lru_cache(maxsize=None)
