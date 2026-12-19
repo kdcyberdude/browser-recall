@@ -8,6 +8,72 @@ A local browser activity recorder and API-replay daemon — observes the authent
 >
 > *Post-training Inkling 2 Mini with Halo offline GRPO cut browser UI actions in half while raising clean solve rate across RecallBench held-out workflows.*
 
+## Install (one command: Recall Server + Recall DB + Recall Extension + MCP + autostart)
+
+**macOS / Linux**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kdcyberdude/browser-recall/main/install.sh | bash
+```
+
+**Windows** (PowerShell)
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/kdcyberdude/browser-recall/main/install.ps1 | iex"
+```
+
+| Part | What it is | Where it ends up |
+|---|---|---|
+| **Recall Server** | One background process: records your browser over CDP, serves MCP at `http://127.0.0.1:8765/mcp` (tools `query`, `request`) and the extension at `ws://127.0.0.1:8765/ws` | `~/.browser-recall/server`, starts at login |
+| **Recall DB** | SQLite file with the recordings; written only by the Recall Server | `~/.local/share/browser-recall/capture.db` |
+| **Recall Extension** | Chrome/Brave overlay: command bar, voice, History, Tasks, Settings | `~/.browser-recall/extension` (Load unpacked) |
+| **MCP for AI agents** | The Recall Server's `/mcp` registered with Antigravity, Claude Code, Codex, Cursor, Gemini CLI, VS Code, Windsurf, Claude Desktop (whichever are installed) | each agent's own config |
+
+The installer:
+
+1. installs [uv](https://docs.astral.sh/uv/) (which fetches Python 3.11+ if needed) and puts everything in `~/.browser-recall`;
+2. asks which AI provider the agent uses (OpenAI, Anthropic, or any OpenAI-compatible API) and saves the key to `~/.config/browser-recall/settings.json` (mode 600);
+3. starts the Recall Server now and at every login (systemd user service on Linux, LaunchAgent on macOS, Task Scheduler on Windows; no admin needed);
+4. registers the MCP server with every AI agent it finds;
+5. adds the `browser-recall` command and opens the two browser pages that need one click each (Chrome and Brave don't let scripts do these):
+   - `chrome://inspect/#remote-debugging` (or `brave://…`): turn on remote debugging, then click **Allow** when the browser asks;
+   - `chrome://extensions`: turn on **Developer mode**, click **Load unpacked**, pick `~/.browser-recall/extension` (the path is on the clipboard).
+
+Then press **Alt+Shift+K** (**Cmd+Shift+K** on Mac) on any page. Run the installer again to update; recordings and settings are kept.
+
+### The `browser-recall` command
+
+```bash
+browser-recall status                    # Recall Server, browser connection, AI provider, Recall DB, MCP registrations
+browser-recall start | stop | restart
+browser-recall logs -f
+browser-recall provider                  # change AI provider / API key
+browser-recall mcp install               # register MCP with every AI agent found
+browser-recall mcp install claude-code   # ...or just one: antigravity, claude-code, codex, cursor,
+browser-recall mcp uninstall codex       #    gemini-cli, vscode, windsurf, claude-desktop
+browser-recall mcp status
+browser-recall uninstall [--purge]       # --purge also deletes the Recall DB and settings
+```
+
+Any other MCP client: add the Streamable HTTP server `http://127.0.0.1:8765/mcp`, or for stdio-only clients run
+`~/.browser-recall/server/.venv/bin/python ~/.browser-recall/server/mcp_stdio.py`. `/mcp` only accepts local clients:
+requests from web pages (any `Origin` other than the extension) or with a non-local `Host` are refused.
+
+Installer options are environment variables: `BR_PORT=8800`, `BR_REF=<branch>`, `BR_MCP=claude-code,codex` (only these agents),
+`BR_NO_MCP=1`, `BR_NO_AUTOSTART=1`, `BR_PROVIDER=openai BR_API_KEY=…` for a non-interactive install (see the header of
+[install.sh](install.sh)). Server log: `~/.local/share/browser-recall/server.log`.
+
+### Repository layout
+
+| Folder | What it is |
+|---|---|
+| `extension/` | Recall Extension (MV3, plain JS, no build step) |
+| `server/` | Recall Server (Python, FastAPI) + `recall_agent.harness` (CDP recorder, Recall DB store, MCP tools) + `cli.py`, `mcp_install.py`, `mcp_stdio.py` |
+| `daemon/`, `mcp/`, `knowledge/`, `storage/`, … | Original Node.js recorder daemon and its stdio MCP server, documented below. Not installed by default; the Recall Server replaces it and only reads `daemon/replay-page-js.json` |
+| `install.sh`, `install.ps1`, `uninstall.*` | Installers |
+
+`extension/` and `server/` are synced from the Halo workspace with `scripts/sync-from-halo.sh`.
+
 ## What Recall Does
 
 Recall connects to a running Chromium-based browser via the Chrome DevTools Protocol (CDP) and silently records a rich, structured log of all browser activity:
@@ -77,6 +143,25 @@ The MCP server starts automatically when the daemon starts (`npm start`). Wire y
 // Example Cursor / Claude Desktop MCP config
 { "command": "node", "args": ["/path/to/browser_recall/mcp/index.js"] }
 ```
+
+### Recall layer for agents (MCP over HTTP, in the daemon)
+
+The daemon also serves an MCP endpoint at `http://127.0.0.1:<mcp.httpPort>/mcp` (default 7332, env `RECALL_MCP_PORT`;
+JSON-RPC over POST, session id in the `mcp-session-id` header). It runs inside the daemon so tools can use the live
+CDP sessions. Model-facing tools:
+
+- `recall_lookup(site, intent)` — BM25 top-5 **endpoint cards** for a site (method, URL pattern, typed params with
+  examples and allowed `<select>` values, CSRF source, effect, success check), ~300 tokens each.
+- `recall_replay(card_id, params)` — runs the request with new params **inside the recorded page** (`fetch` with the
+  page's own cookies), re-reads the CSRF token from the page, follows redirects, checks the recorded success
+  condition and returns `status / check_passed / final_url / csrf_refreshed` plus the response as page text.
+
+Harness-only JSON-RPC methods: `recall/bind {target_id, sites, stores, write_store}` (bind a session to a page
+target, a site-name→origin map and card stores), `recall/record {note}` (build cards from the evidence recorded since
+the last bind/record into `recall_cards`), `recall/cards`, `recall/stats`. Cards are built by `knowledge/cards.js`
+(a port of the Python agent harness recorder; `test/recall-cards.test.js` checks byte parity against golden
+fixtures) from `network_requests`/`network_responses` via `knowledge/card-source.js`; replay is
+`daemon/recall-replay.js` with the in-page JS in `daemon/replay-page-js.json` (the one source, also loaded by the harness; edit there).
 
 ## Features
 

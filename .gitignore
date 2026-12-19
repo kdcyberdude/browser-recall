@@ -17,3 +17,9 @@ node_modules/
 *.swp
 .idea/
 .vscode/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/

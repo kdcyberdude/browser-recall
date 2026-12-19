@@ -1,0 +1,24 @@
+[project]
+name = "browser-recall-server"
+version = "0.2.0"
+description = "Browser Recall Server: pure-CDP recorder (SQLite), 2-tool MCP (/mcp) and the extension's UI hub (/ws)"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi",
+  "uvicorn[standard]",
+  "openai",
+  "httpx",
+  "websockets>=13",
+  # imported by recall_agent.harness.browser (shared snapshot JS); no browser download is needed to run the server
+  "playwright",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

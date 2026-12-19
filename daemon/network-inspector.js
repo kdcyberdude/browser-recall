@@ -107,13 +107,48 @@ export function shouldCapture(resourceType, url, captureConfig) {
     if (lowerUrl.includes(pattern.toLowerCase())) return false;
   }
 
-  // Tracker/analytics pattern exclusions
+  // Tracker/analytics pattern exclusions. Matched against whole tokens, not raw substrings:
+  // a hostname label part may start with the pattern (google-analytics.com, browser-intake-datadoghq.com),
+  // a whole path segment (minus extension) must equal it (/collect, /g/collect, /rum, /beacon.gif). A substring match dropped real
+  // endpoints such as /forum (rum), /shopping (ping), /collections (collect) and /orders/1/tracking.
   const trackerPatterns = captureConfig?.excludeTrackerPatterns ?? DEFAULT_TRACKER_PATTERNS;
-  for (const pattern of trackerPatterns) {
-    if (lowerUrl.includes(pattern.toLowerCase())) return false;
-  }
+  if (trackerPatterns.length > 0 && isTrackerUrl(hostname, lowerPath, trackerPatterns)) return false;
 
   return true;
+}
+
+/**
+ * True if the URL looks like tracker/analytics traffic (see shouldCapture).
+ * @param {string} hostname
+ * @param {string} lowerPath
+ * @param {string[]} patterns
+ * @returns {boolean}
+ */
+export function isTrackerUrl(hostname, lowerPath, patterns) {
+  const hostTokens = hostname.toLowerCase().split(/[.\-_]/).filter(Boolean);
+  const pathTokens = lowerPath.split('/').filter(Boolean).map((seg) => seg.replace(/\.[a-z0-9]+$/, ''));
+  for (const raw of patterns) {
+    const p = raw.toLowerCase();
+    if (hostTokens.some((t) => t.startsWith(p))) return true;
+    if (pathTokens.some((t) => t === p)) return true;
+  }
+  return false;
+}
+
+/**
+ * Request body of a CDP Network.Request: postData, else the joined postDataEntries (base64 bytes).
+ * @param {object} request
+ * @returns {string|null}
+ */
+function requestBody(request) {
+  if (request?.postData != null) return request.postData;
+  const entries = request?.postDataEntries;
+  if (Array.isArray(entries) && entries.length > 0) {
+    try {
+      return entries.map((e) => (e.bytes ? Buffer.from(e.bytes, 'base64').toString('utf8') : '')).join('');
+    } catch { /* fall through */ }
+  }
+  return null;
 }
 
 /**
@@ -328,6 +363,13 @@ export class NetworkInspector extends EventEmitter {
      * @type {Set<string>}
      */
     this._detachedSessions = new Set();
+
+    /**
+     * Per CDP session id: requests that finished loading and are being persisted (post data / body fetch / insert),
+     * so flush() can wait for exactly these.
+     * @type {Map<string, Set<Promise<void>>>}
+     */
+    this._persisting = new Map();
   }
 
   /**
@@ -414,6 +456,7 @@ export class NetworkInspector extends EventEmitter {
     // Mark as detached so any body-fetch tasks still queued in _bodyFetchChains
     // for this session's requests know to bail out silently.
     this._detachedSessions.add(sessionId);
+    this._persisting.delete(sessionId);
 
     // Drop any pending requests for this session
     for (const key of this._pending.keys()) {
@@ -436,10 +479,28 @@ export class NetworkInspector extends EventEmitter {
     entry.handler(method, params);
   }
 
+  /**
+   * Wait until the requests of a CDP session that are in flight now are persisted (or `timeoutMs` passes), so a
+   * reader of recall.db sees everything up to this moment.
+   * @param {string} sessionId
+   * @param {number} [timeoutMs]
+   */
+  async flush(sessionId, timeoutMs = 3000) {
+    const end = Date.now() + timeoutMs;
+    const inFlight = () => [...this._pending.keys()].some((k) => k.startsWith(`${sessionId}:`));
+    while (inFlight() && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+    // every finished request of this session that is still being persisted (its post data / body fetch can wait
+    // behind other pages' body fetches in the per-browser queue)
+    const work = [...(this._persisting.get(sessionId) ?? [])];
+    if (work.length) await Promise.race([Promise.all(work), new Promise((r) => setTimeout(r, Math.max(0, end - Date.now())))]);
+    await new Promise((r) => setImmediate(r));
+  }
+
   stop() {
     this._sessions.clear();
     this._pending.clear();
     this._detachedSessions.clear();
+    this._persisting.clear();
     // Drop references to in-flight body-fetch chains so their pending CDP
     // timeout timers don't hold the event loop open during shutdown.
     this._bodyFetchChains.clear();
@@ -603,6 +664,17 @@ export class NetworkInspector extends EventEmitter {
 
     const url = request?.url ?? '';
 
+    // A redirect reuses the requestId: the previous hop (e.g. a form POST answered with 302) gets
+    // no loadingFinished. Persist it now, before its pending entry is replaced by the next hop.
+    if (params.redirectResponse) {
+      const prevKey = `${sessionId}:${cdpRequestId}`;
+      const prev = this._pending.get(prevKey);
+      if (prev) {
+        this._pending.delete(prevKey);
+        this._persistRedirectHop(prev, params.redirectResponse, timestamp);
+      }
+    }
+
     if (!shouldCapture(resourceType, url, this.config?.capture)) {
       this._filteredCount++;
       metrics.increment(M.NETWORK_REQUEST_FILTERED);
@@ -620,7 +692,8 @@ export class NetworkInspector extends EventEmitter {
       resourceType,
       initiatorType: initiator?.type ?? null,
       headers: request?.headers ?? {},
-      postData: request?.postData ?? null,
+      postData: requestBody(request),
+      hasPostData: !!request?.hasPostData,
       timestamp,
       frameId: frameId ?? null,
       loaderId: loaderId ?? null,
@@ -699,10 +772,14 @@ export class NetworkInspector extends EventEmitter {
     this._pending.delete(key);
 
     // Persist to DB asynchronously — never block the event loop
-    this._persistRequest(pending, cdpSend, finishedTimestamp, encodedDataLength).catch((err) => {
+    const work = this._persistRequest(pending, cdpSend, finishedTimestamp, encodedDataLength).catch((err) => {
       metrics.increment(M.NETWORK_ERROR);
       console.error(`[net-inspector] unexpected error persisting request ${cdpRequestId}:`, err.message);
     });
+    if (!this._persisting.has(sessionId)) this._persisting.set(sessionId, new Set());
+    const set = this._persisting.get(sessionId);
+    set.add(work);
+    work.finally(() => set.delete(work));
   }
 
   /**
@@ -957,6 +1034,67 @@ export class NetworkInspector extends EventEmitter {
   }
 
   /**
+   * Persist one redirect hop (request + its 3xx response, no body).
+   *
+   * @param {object} pending
+   * @param {object} redirectResponse  CDP Network.Response of the 3xx
+   * @param {number} timestamp  CDP timestamp of the next hop's requestWillBeSent
+   */
+  _persistRedirectHop(pending, redirectResponse, timestamp) {
+    const startedAt = pending.timestamp && pending.timestamp > 1_000_000
+      ? new Date(pending.timestamp * 1000).toISOString()
+      : new Date().toISOString();
+    const completedAt = timestamp && timestamp > 1_000_000
+      ? new Date(timestamp * 1000).toISOString()
+      : new Date().toISOString();
+    try {
+      const networkRequestId = insertNetworkRequest(this.db, {
+        browser_session_id: pending.browserSessionId,
+        target_session_id: pending.targetSessionDbId,
+        frame_id: pending.frameId,
+        page_visit_id: this._navigationTracker?.getActivePageVisitId(pending.sessionId, pending.frameId, pending.loaderId) ?? null,
+        cdp_request_id: pending.cdpRequestId,
+        loader_id: pending.loaderId,
+        url: pending.url,
+        method: pending.method,
+        resource_type: pending.resourceType,
+        initiator_type: pending.initiatorType,
+        request_headers: JSON.stringify(pending.headers),
+        request_body: pending.postData ?? null,
+        request_body_json: tryJsonStringify(pending.postData),
+        started_at: startedAt,
+        completed_at: completedAt,
+        status: redirectResponse.status ?? null,
+        error_text: null,
+      });
+      const networkResponseId = insertNetworkResponse(this.db, {
+        network_request_id: networkRequestId,
+        status_code: redirectResponse.status ?? null,
+        status_text: redirectResponse.statusText ?? null,
+        mime_type: redirectResponse.mimeType ?? null,
+        response_headers: redirectResponse.headers ? JSON.stringify(redirectResponse.headers) : null,
+        response_body: null,
+        response_body_json: null,
+        response_body_truncated: 0,
+        ttfb_ms: null,
+        duration_ms: null,
+        body_size_bytes: 0,
+        source: 'CDP-redirect',
+        capture_success: 1,
+      });
+      this._responseCount++;
+      this.emit('request-captured', { sessionId: pending.sessionId, networkRequestId });
+      this.emit('response-captured', { sessionId: pending.sessionId, networkRequestId, networkResponseId });
+      if (this._correlationEngine) {
+        this._correlationEngine.onNetworkRequest({ id: networkRequestId, target_session_id: pending.targetSessionDbId, started_at: startedAt, completed_at: completedAt, resource_type: pending.resourceType, frame_id: pending.frameId });
+      }
+    } catch (err) {
+      metrics.increment(M.NETWORK_ERROR);
+      console.error(`[net-inspector] DB error persisting redirect hop ${pending.cdpRequestId}:`, err.message);
+    }
+  }
+
+  /**
    * Retrieve the response body, then persist both request and response rows.
    *
    * @param {object} pending
@@ -985,6 +1123,14 @@ export class NetworkInspector extends EventEmitter {
       if (finishedTimestamp) {
         durationMs = (finishedTimestamp - reqTime) * 1000;
       }
+    }
+
+    // Large and multipart bodies are not inlined in requestWillBeSent: fetch them.
+    if (pending.hasPostData && pending.postData == null) {
+      try {
+        const r = await cdpSend('Network.getRequestPostData', { requestId: pending.cdpRequestId });
+        pending.postData = r?.postData ?? null;
+      } catch { /* body gone; keep null */ }
     }
 
     // Retrieve body before inserting rows so we can skip truly identical captures

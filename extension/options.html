@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Browser Recall · Settings</title>
+  <meta name="color-scheme" content="light dark">
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><img src="icon48.png" alt="" width="24" height="24"><span>Browser Recall</span></div>
+    <nav class="top-nav" aria-label="Views">
+      <a href="history.html">History</a>
+      <a href="run.html">Tasks</a>
+      <a href="options.html" class="active">Settings</a>
+    </nav>
+    <div class="top-right">
+      <button id="top-rec-btn" type="button" class="rec-pill off" title="Toggle activity recording" hidden>
+        <i class="rec-dot"></i><span></span>
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <h1>Settings</h1>
+    <p class="lead">Press <kbd id="key">⇧⌘K</kbd> on any page, type or speak a task, press <kbd>↵</kbd>.
+      <a href="#" id="shortcuts">Change shortcuts</a></p>
+
+    <section>
+      <h2>Activity Recording</h2>
+      <div class="field rec-row">
+        <span id="cdp-status" class="status"></span>
+        <div class="rec-actions">
+          <button id="rec-toggle" type="button" class="rec-action" disabled>Stop Recording</button>
+          <button id="cdp-reconnect" type="button">Reconnect CDP</button>
+        </div>
+      </div>
+      <p id="cdp-hint" class="muted"></p>
+      <label class="toggle"><input type="checkbox" id="rec-incognito"> Record Incognito / Private windows</label>
+    </section>
+
+    <section id="models" class="models-card">
+      <details id="models-details" class="models-details">
+        <summary class="models-summary">
+          <div class="models-sum-left">
+            <span class="sec-kicker">Models</span>
+            <div class="models-sum-val">
+              <strong id="models-current"></strong>
+              <span id="models-current-badge" class="badge" hidden></span>
+            </div>
+          </div>
+          <span class="models-expand-cue">
+            <span class="cue-closed">Change ▾</span>
+            <span class="cue-open">Hide ▴</span>
+          </span>
+        </summary>
+        <div class="models-body">
+          <p class="muted" id="models-note">Pick the model that runs your tasks. Sign in with an account, add an API key, or point to your trained model.</p>
+          <div id="provs"></div>
+        </div>
+      </details>
+    </section>
+
+    <section>
+      <h2>Server &amp; MCP</h2>
+      <div class="field">
+        <span id="status" class="status"></span>
+        <input id="bridge-url" spellcheck="false" aria-label="Server WebSocket URL">
+      </div>
+      <p id="mcp-info" class="muted">MCP endpoint: <code>http://127.0.0.1:8765/mcp</code> (tools: <code>query</code>, <code>request</code>)</p>
+    </section>
+
+    <section>
+      <h2>Database</h2>
+      <p id="db-info" class="muted"></p>
+      <div class="actions">
+        <button id="open-history" type="button">Open History</button>
+        <button id="clear-db" type="button" class="danger">Clear all recordings…</button>
+      </div>
+    </section>
+  </main>
+  <script src="options.js"></script>
+</body>
+</html>

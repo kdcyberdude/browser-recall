@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Browser Recall · Tasks</title>
+  <meta name="color-scheme" content="light dark">
+  <link rel="stylesheet" href="run.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <img src="icon48.png" alt="" width="24" height="24">
+      <span>Browser Recall</span>
+    </div>
+    <div class="top-nav" role="navigation" aria-label="Views">
+      <a href="history.html">History</a>
+      <a href="run.html" class="active">Tasks</a>
+      <a href="options.html">Settings</a>
+    </div>
+    <div class="top-right">
+      <button id="top-rec-btn" type="button" class="rec-pill off" title="Toggle activity recording" hidden>
+        <i class="rec-dot"></i><span></span>
+      </button>
+    </div>
+  </header>
+  <div class="shell">
+    <aside>
+      <div class="side-cap">Recent conversations</div>
+      <nav id="history" aria-label="Recent conversations"></nav>
+    </aside>
+    <div class="main-col">
+      <main id="main" tabindex="-1"></main>
+      <form id="followup-form" class="followup-bar" hidden>
+        <div id="followup-err" class="followup-err" role="alert" hidden></div>
+        <div class="followup-inner">
+          <input id="followup-input" type="text" placeholder="Ask a follow-up question…" autocomplete="off" spellcheck="false" aria-label="Ask a follow-up question">
+          <button id="followup-btn" type="submit" class="followup-send">Ask follow-up</button>
+        </div>
+      </form>
+    </div>
+  </div>
+  <script src="run.js"></script>
+</body>
+</html>

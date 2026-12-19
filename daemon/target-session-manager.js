@@ -346,6 +346,68 @@ export class TargetSessionManager extends EventEmitter {
     return state.cdp;
   }
 
+  /**
+   * The attached session of a page target, for running commands in it (recall replay).
+   * @param {string} targetId
+   * @returns {{ browserName: string, sessionId: string, targetId: string, dbRowId: number|null,
+   *             url: string|null, send: (method: string, params?: object, timeoutMs?: number) => Promise<object>,
+   *             ready: Promise<void> } | null}
+   */
+  getPageSession(targetId) {
+    for (const [browserName, state] of this._browsers) {
+      for (const [sessionId, entry] of state.sessions) {
+        if (entry.targetId !== targetId || entry.targetType !== 'page') continue;
+        const info = state.targets.get(targetId);
+        return {
+          browserName, sessionId, targetId, dbRowId: entry.dbRowId, url: info?.url ?? entry.url ?? null,
+          send: (method, params, timeoutMs) => state.cdp.send(method, params ?? {}, sessionId, timeoutMs),
+          ready: entry.ready ?? Promise.resolve(),
+        };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Wait until a page target is attached and its domains are enabled (so its next request is recorded).
+   * @param {string} targetId
+   * @param {number} [timeoutMs]
+   */
+  async waitForPageSession(targetId, timeoutMs = 5000) {
+    const end = Date.now() + timeoutMs;
+    for (;;) {
+      const s = this.getPageSession(targetId);
+      if (s) { await s.ready; return s; }
+      if (Date.now() > end) return null;
+      for (const [browserName, state] of this._browsers) {
+        if (!state.targets.has(targetId)) {
+          try {
+            const { targetInfo } = await state.cdp.send('Target.getTargetInfo', { targetId });
+            if (targetInfo) state.targets.set(targetId, targetInfo);
+          } catch { continue; }
+        }
+        if (state.targets.has(targetId)) this._attachToTarget(browserName, targetId).catch(() => {});
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+
+  /**
+   * Attached page sessions (url, targetId), most recently attached last.
+   * @returns {Array<{ targetId: string, url: string|null }>}
+   */
+  listPageSessions() {
+    const out = [];
+    for (const state of this._browsers.values()) {
+      for (const entry of state.sessions.values()) {
+        if (entry.targetType === 'page') {
+          out.push({ targetId: entry.targetId, url: state.targets.get(entry.targetId)?.url ?? entry.url ?? null });
+        }
+      }
+    }
+    return out;
+  }
+
   /** @returns {number} */
   get attachedTargetCount() {
     let n = 0;
@@ -420,6 +482,27 @@ export class TargetSessionManager extends EventEmitter {
   }
 
   /**
+   * Network.enable with durable messages: response bodies are kept in the browser process, so a body is still there
+   * when the serialized Network.getResponseBody runs after the page navigated away (without it, the renderer drops
+   * the previous document's bodies on commit: "No resource with given identifier found"). Falls back to a plain
+   * enable on browsers without the option. capture.durableBodyBufferBytes = 0 turns it off.
+   */
+  async _enableNetwork(cdp, sessionId) {
+    const total = Number(this.config?.capture?.durableBodyBufferBytes ?? 100 * 1024 * 1024);
+    if (total > 0) {
+      try {
+        await cdp.send('Network.enable', {
+          maxTotalBufferSize: total,
+          maxResourceBufferSize: Math.min(total, 10 * 1024 * 1024), // Chrome's default per-resource limit
+          enableDurableMessages: true,
+        }, sessionId);
+        return;
+      } catch { /* older browser: plain enable below */ }
+    }
+    await cdp.send('Network.enable', {}, sessionId);
+  }
+
+  /**
    * Enable CDP domains on a newly attached session.
    * @param {string} browserName
    * @param {string} sessionId  CDP session id
@@ -432,7 +515,8 @@ export class TargetSessionManager extends EventEmitter {
     const cmds = ['Page.enable', 'Network.enable', 'Runtime.enable'];
     for (const method of cmds) {
       try {
-        await state.cdp.send(method, {}, sessionId);
+        if (method === 'Network.enable') await this._enableNetwork(state.cdp, sessionId);
+        else await state.cdp.send(method, {}, sessionId);
       } catch (err) {
         console.warn(
           `[tsm] [${browserName}] could not enable ${method} on session ${sessionId}:`,
@@ -607,7 +691,8 @@ export class TargetSessionManager extends EventEmitter {
 
     // Enable domains for relevant targets
     if (RELEVANT_TARGET_TYPES.has(targetType)) {
-      this._enableDomainsForSession(browserName, sessionId).catch((err) => {
+      const entry = state.sessions.get(sessionId);
+      entry.ready = this._enableDomainsForSession(browserName, sessionId).catch((err) => {
         console.warn(`[tsm] [${browserName}] domain enable error:`, err.message);
       });
     }

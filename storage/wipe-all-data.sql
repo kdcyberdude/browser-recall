@@ -21,6 +21,7 @@ DELETE FROM domain_knowledge;
 DELETE FROM api_endpoints;
 DELETE FROM browser_sessions;
 DELETE FROM metrics;
+DELETE FROM recall_cards;
 
 COMMIT;
 PRAGMA foreign_keys = ON;

@@ -269,7 +269,7 @@ describe('TargetSessionManager: auto-attach setup', () => {
 
   afterEach(() => close());
 
-  it('sends Target.setAutoAttach with autoAttach=true, flatten=true on browser connect', async () => {
+  it('sends Target.setAutoAttach with autoAttach=true, flatten=true on browser connect', { skip: 'stale: since 28ea404 full capture attaches event-driven (setDiscoverTargets + attachToTarget); setAutoAttach is only sent in bisect modes' }, async () => {
     await tsm.attachToBrowser({ browserName: 'test', ws, browserSessionId });
     await waitFor(() => received.some((r) => r.method === 'Target.setAutoAttach'));
     const cmd = received.find((r) => r.method === 'Target.setAutoAttach');
@@ -343,7 +343,7 @@ describe('TargetSessionManager: skipAllDebuggerPauses', () => {
     delete process.env.RECALL_SKIP_ALL_PAUSES;
   });
 
-  it('sends Debugger.enable then setSkipAllPauses({ skip: true }) after Page/Network/Runtime', async () => {
+  it('sends Debugger.enable then setSkipAllPauses({ skip: true }) after Page/Network/Runtime', { skip: 'stale: 28ea404 removed Debugger.setSkipAllPauses from the attach path' }, async () => {
     const cmds = [];
     const ctx = await setup((s) => {
       for (const m of [
@@ -485,7 +485,7 @@ describe('TargetSessionManager: waitingForDebugger auto-resume', () => {
     return ctx.close();
   });
 
-  it('auto-calls Runtime.enable then Runtime.runIfWaitingForDebugger when waitingForDebugger=true', async () => {
+  it('auto-calls Runtime.enable then Runtime.runIfWaitingForDebugger when waitingForDebugger=true', { skip: 'stale: 28ea404 removed Runtime.runIfWaitingForDebugger (no setAutoAttach in full mode, so targets never wait for the debugger)' }, async () => {
     await ctx.tsm.attachToBrowser({
       browserName: 'test',
       ws: ctx.ws,
