@@ -19,8 +19,11 @@ if ((Test-Path $Py) -and (Test-Path (Join-Path $BrHome 'server\cli.py'))) {
 $CliName = if ($Service -ne 'browser-recall') { $Service } else { 'browser-recall' }
 Remove-Item (Join-Path $env:USERPROFILE ".local\bin\$CliName.cmd") -ErrorAction SilentlyContinue
 
-Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+$task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+if ($task -and (($task.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' ').Contains((Join-Path $BrHome 'server\launch.py'))) {
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+}
 Remove-Item (Join-Path ([Environment]::GetFolderPath('Startup')) "$Service.vbs") -ErrorAction SilentlyContinue
 $pat = [regex]::Escape((Join-Path $BrHome 'server\launch.py'))
 Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
