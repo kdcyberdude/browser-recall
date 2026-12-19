@@ -1,4 +1,4 @@
-"""Browser Recall Server: pure-CDP recorder, 2-tool MCP (/mcp), and thin UI hub (/ws).
+"""Recall Server (Browser Recall): pure-CDP recorder, 2-tool MCP (/mcp), and thin UI hub (/ws).
 
 Architecture (first principles):
   1. Built-in Chrome/Brave CDP (`brave://inspect/#remote-debugging` or `chrome://inspect/#remote-debugging`)
@@ -526,10 +526,21 @@ def create_app(srv: RecallServer | None = None) -> FastAPI:
 
     @app.api_route("/mcp", methods=["POST", "DELETE", "GET"])
     async def mcp_endpoint(request: Request):
+        # Only local MCP clients (Claude Code, Codex, ...) and the extension may call /mcp. Web pages must not:
+        # `request` acts with the user's browser session and `query` reads every recording. Browsers always send
+        # Origin on cross-site fetches, a JSON content type forces a CORS preflight (which we never answer), and the
+        # Host check defeats DNS rebinding (MCP Streamable HTTP spec: servers MUST validate Origin).
+        origin = request.headers.get("origin") or ""
+        host = (request.headers.get("host") or "").lower()
+        host = host[1:].split("]")[0] if host.startswith("[") else host.split(":")[0]
+        if (origin and not origin.startswith("chrome-extension://")) or host not in ("127.0.0.1", "localhost", "::1"):
+            return JSONResponse({"error": "forbidden: /mcp only accepts local MCP clients"}, status_code=403)
         if request.method == "DELETE":
             return Response(status_code=200)
         if request.method == "GET":
             return Response(status_code=405, headers={"allow": "POST, DELETE"})
+        if "application/json" not in (request.headers.get("content-type") or "").lower():
+            return JSONResponse({"error": "Content-Type must be application/json"}, status_code=415)
         try:
             msg = await request.json()
         except Exception:

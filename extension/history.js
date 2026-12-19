@@ -300,7 +300,7 @@ async function loadData({manual = false} = {}) {
     if (!hasRenderedData) {
       $('#detail-view').hidden = true;
       $('#empty-state').hidden = false;
-      $('#empty-msg').textContent = 'Start the Browser Recall server to inspect captured history: cd demo/bridge && uv run python server.py';
+      $('#empty-msg').textContent = 'Start the Recall Server to inspect captured history: run `browser-recall start` (it also starts by itself at login).';
       $('#host-list').replaceChildren();
     }
     if (!offlineRetry) offlineRetry = setInterval(() => loadData(), 2500);

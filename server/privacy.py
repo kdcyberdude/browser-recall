@@ -1,8 +1,8 @@
-"""What may leave the bridge in a card (stored by the extension, exported, shown to the model).
+"""What may leave the Recall Server in a card (stored by the extension, exported, shown to the model).
 
 Mirrors extension/redact.js: a param whose name or example looks secret (password, token, key, session, ...) keeps
 its name but its example becomes "[redacted]"; cards of login / auth / password / token endpoints are dropped. The
-extension's live recording (cookies, CSRF values) only passes through the bridge's memory; it is never written.
+extension's live recording (cookies, CSRF values) only passes through the Recall Server's memory; it is never written.
 """
 from __future__ import annotations
 

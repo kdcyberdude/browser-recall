@@ -2,12 +2,22 @@
 #   powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.browser-recall\uninstall.ps1"          keep data
 #   powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.browser-recall\uninstall.ps1" -Purge   delete data too
 # Remove the extension yourself on chrome://extensions (or brave://extensions).
-param([switch]$Purge)
+param([switch]$Purge, [switch]$Delay)
 $ErrorActionPreference = 'Continue'
+if ($Delay) { Start-Sleep -Seconds 2 }   # started by `browser-recall uninstall`: let its python.exe exit first
 
 $BrHome  = if ($env:BR_HOME) { $env:BR_HOME } else { Join-Path $env:USERPROFILE '.browser-recall' }
 $Service = if ($env:BR_SERVICE_NAME) { $env:BR_SERVICE_NAME } else { 'browser-recall' }
 $TaskName = "Browser Recall Server" + $(if ($Service -ne 'browser-recall') { " ($Service)" } else { "" })
+
+$Py = Join-Path $BrHome 'server\.venv\Scripts\python.exe'
+if ((Test-Path $Py) -and (Test-Path (Join-Path $BrHome 'server\cli.py'))) {
+    Write-Host "Removing the MCP server from AI agents:"
+    & $Py -X utf8 (Join-Path $BrHome 'server\cli.py') mcp uninstall
+    Start-Sleep -Milliseconds 300
+}
+$CliName = if ($Service -ne 'browser-recall') { $Service } else { 'browser-recall' }
+Remove-Item (Join-Path $env:USERPROFILE ".local\bin\$CliName.cmd") -ErrorAction SilentlyContinue
 
 Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue

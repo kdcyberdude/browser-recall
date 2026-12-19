@@ -37,7 +37,7 @@ function applyStatusUI(r, url) {
   }
 
   $('#cdp-hint').textContent = !connected
-    ? 'Start the Browser Recall server first (cd demo/bridge && uv run python server.py) to connect to Brave/Chrome CDP.'
+    ? 'Start the Recall Server first (run `browser-recall start`; it also starts by itself at login) to connect to Brave/Chrome CDP.'
     : paused
       ? 'Recording is disabled — no browsing activity, requests, or cookies are being written to the database.'
       : cdpOn

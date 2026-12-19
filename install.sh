@@ -3,7 +3,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/kdcyberdude/browser-recall/main/install.sh | bash
 #
-# Installs the Browser Recall Server (recorder DB + MCP + extension hub) and the Chrome/Brave extension files into
+# Installs the Recall Server (records the browser into the Recall DB, serves MCP + the extension) and the Recall Extension into
 # ~/.browser-recall, starts the server on every login (systemd user service / macOS LaunchAgent), asks for the AI
 # provider API key, then opens the two browser pages that need one click each (Chrome does not let scripts do these).
 # Re-running it updates an existing install and keeps your recordings and settings.
@@ -14,6 +14,7 @@
 #   BR_SOURCE=/path/to/checkout    install from a local checkout instead of downloading
 #   BR_PORT=8765                   server port (the extension's default is 8765)
 #   BR_PROVIDER, BR_API_KEY, BR_MODEL, BR_BASE_URL   set the AI provider without prompting
+#   BR_MCP=claude-code,codex       which AI agents get the MCP server (default: every one found; BR_NO_MCP=1 for none)
 #   BR_NO_AUTOSTART=1  BR_NO_BROWSER=1  BR_SERVICE_NAME=browser-recall
 set -euo pipefail
 
@@ -106,13 +107,14 @@ done
 mkdir -p "$(dirname "$LOG")"
 AUTOSTART=""
 
-start_detached() {
-  (cd "$BR_HOME/server" && env "${ENV_VARS[@]}" nohup "$PY" "$BR_HOME/server/launch.py" --log >/dev/null 2>&1 & echo $! >"$BR_HOME/server.pid")
+start_detached() {  # exec: the background job *is* the server (right PID, no shell holding our stdout open)
+  (cd "$BR_HOME/server" && exec env "${ENV_VARS[@]}" nohup "$PY" "$BR_HOME/server/launch.py" --log) </dev/null >/dev/null 2>&1 &
+  echo $! >"$BR_HOME/server.pid"
 }
 
 if [ -n "${BR_NO_AUTOSTART:-}" ]; then
   step "Starting the server (autostart skipped: BR_NO_AUTOSTART)"
-  start_detached; AUTOSTART="none (started once)"
+  start_detached; AUTOSTART="none (started once)"; KIND=none
 elif [ "$OS" = Darwin ]; then
   step "Adding a LaunchAgent so the server starts at login"
   PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
@@ -136,7 +138,7 @@ elif [ "$OS" = Darwin ]; then
   } >"$PLIST"
   launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
   launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null || launchctl load -w "$PLIST"
-  AUTOSTART="LaunchAgent $PLIST"
+  AUTOSTART="LaunchAgent $PLIST"; KIND=launchd
 elif have systemctl && systemctl --user show-environment >/dev/null 2>&1; then
   step "Adding a systemd user service so the server starts at login"
   UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$BR_SERVICE_NAME.service"
@@ -159,7 +161,7 @@ elif have systemctl && systemctl --user show-environment >/dev/null 2>&1; then
   systemctl --user daemon-reload
   systemctl --user enable "$BR_SERVICE_NAME.service" >/dev/null 2>&1
   systemctl --user restart "$BR_SERVICE_NAME.service"
-  AUTOSTART="systemd user service $BR_SERVICE_NAME (systemctl --user status $BR_SERVICE_NAME)"
+  AUTOSTART="systemd user service $BR_SERVICE_NAME (systemctl --user status $BR_SERVICE_NAME)"; KIND=systemd
 else
   step "Adding a desktop autostart entry (no systemd user session found)"
   DESK="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/$BR_SERVICE_NAME.desktop"
@@ -174,10 +176,24 @@ else
     echo "X-GNOME-Autostart-enabled=true"
   } >"$DESK"
   start_detached
-  AUTOSTART="desktop autostart $DESK"
+  AUTOSTART="desktop autostart $DESK"; KIND=desktop
 fi
 
-# ------------------------------------------------------------------------------------------------ 6. health
+# ------------------------------------------------------------------------------------------------ 6. CLI
+"$PY" - "$BR_HOME/install.json" "$BR_PORT" "$BR_SERVICE_NAME" "$KIND" "$LABEL" "$LOG" <<'PYEOF'
+import json, sys
+out, port, service, kind, label, log = sys.argv[1:]
+json.dump({"port": port, "service": service, "autostart": kind, "label": label, "log": log}, open(out, "w"), indent=2)
+PYEOF
+mkdir -p "$BR_HOME/bin" "$HOME/.local/bin"
+CLI="$BR_HOME/bin/browser-recall"
+printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$PY" "$BR_HOME/server/cli.py" >"$CLI"
+chmod +x "$CLI"
+CLI_NAME="browser-recall"; [ "$BR_SERVICE_NAME" != browser-recall ] && CLI_NAME="$BR_SERVICE_NAME"
+ln -sf "$CLI" "$HOME/.local/bin/$CLI_NAME"
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) warn "$HOME/.local/bin is not on your PATH; open a new terminal or run $CLI";; esac
+
+# ------------------------------------------------------------------------------------------------ 7. health
 step "Waiting for the server on http://127.0.0.1:$BR_PORT"
 ok=""
 for _ in $(seq 1 40); do
@@ -186,7 +202,15 @@ for _ in $(seq 1 40); do
 done
 if [ -n "$ok" ]; then echo "server is running"; else warn "server did not answer yet; check the log: $LOG"; fi
 
-# ------------------------------------------------------------------------------------------------ 7. browser
+# ------------------------------------------------------------------------------------------------ 8. MCP for AI agents
+if [ -z "${BR_NO_MCP:-}" ]; then
+  step "Registering the MCP server with your AI agents"
+  MCP_ARGS="${BR_MCP:-}"
+  # shellcheck disable=SC2086
+  "$PY" "$BR_HOME/server/cli.py" mcp install ${MCP_ARGS//,/ } || warn "some MCP registrations failed; retry with: $CLI_NAME mcp install <client>"
+fi
+
+# ------------------------------------------------------------------------------------------------ 9. browser
 EXT="$BR_HOME/extension"
 BROWSER=""; BROWSER_NAME=""; SCHEME="chrome"
 if [ "$OS" = Darwin ]; then
@@ -219,9 +243,11 @@ fi
 cat <<EOF
 
 $(bold "Browser Recall is installed.")
-  Server:     http://127.0.0.1:$BR_PORT  (autostart: $AUTOSTART)
-  Log:        $LOG
-  Recordings: ~/.local/share/browser-recall/capture.db   Settings: ~/.config/browser-recall/settings.json
+  Recall Server: http://127.0.0.1:$BR_PORT  (autostart: $AUTOSTART)
+  MCP:           http://127.0.0.1:$BR_PORT/mcp  (tools: query, request)
+  Log:           $LOG
+  Recall DB:     ~/.local/share/browser-recall/capture.db
+  Settings:      ~/.config/browser-recall/settings.json
 
 $(bold "Two one-time clicks in ${BROWSER_NAME:-Chrome or Brave}") (browsers do not let scripts do these):
   1. On $SCHEME://inspect/#remote-debugging turn on remote debugging, then click Allow when the browser asks
@@ -230,6 +256,9 @@ $(bold "Two one-time clicks in ${BROWSER_NAME:-Chrome or Brave}") (browsers do n
        $EXT
      (the path is on your clipboard if a clipboard tool was found)
 
-Then press Alt+Shift+K (Cmd+Shift+K on Mac) on any page. Change the AI provider in the extension's Settings.
-Update: run this installer again.   Uninstall: bash "$BR_HOME/uninstall.sh"
+Then press Alt+Shift+K (Cmd+Shift+K on Mac) on any page.
+
+  $CLI_NAME status              check everything          $CLI_NAME mcp install codex   add MCP to one agent
+  $CLI_NAME provider            change AI provider/key    $CLI_NAME logs -f             follow the server log
+Update: run this installer again.   Uninstall: $CLI_NAME uninstall  (or bash "$BR_HOME/uninstall.sh")
 EOF

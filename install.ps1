@@ -2,13 +2,13 @@
 #
 #   powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/kdcyberdude/browser-recall/main/install.ps1 | iex"
 #
-# Installs the Browser Recall Server (recorder DB + MCP + extension hub) and the Chrome/Brave extension files into
+# Installs the Recall Server (records the browser into the Recall DB, serves MCP + the extension) and the Recall Extension into
 # %USERPROFILE%\.browser-recall, starts the server at every logon (Task Scheduler, no admin needed; Startup-folder
 # fallback), asks for the AI provider API key, then opens the two browser pages that need one click each.
 # Re-running it updates an existing install and keeps your recordings and settings.
 #
 # Options (environment variables): BR_HOME, BR_REPO, BR_REF, BR_SOURCE, BR_PORT, BR_PROVIDER, BR_API_KEY, BR_MODEL,
-# BR_BASE_URL, BR_NO_AUTOSTART=1, BR_NO_BROWSER=1, BR_SERVICE_NAME   (same meaning as in install.sh)
+# BR_BASE_URL, BR_MCP, BR_NO_MCP=1, BR_NO_AUTOSTART=1, BR_NO_BROWSER=1, BR_SERVICE_NAME   (same meaning as in install.sh)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -109,7 +109,7 @@ $Autostart = ''
 if ($env:BR_NO_AUTOSTART) {
     Step "Starting the server (autostart skipped: BR_NO_AUTOSTART)"
     Start-Process -FilePath $Pyw -ArgumentList $LaunchArgs -WorkingDirectory (Join-Path $BrHome 'server') -WindowStyle Hidden
-    $Autostart = 'none (started once)'
+    $Autostart = 'none (started once)'; $Kind = 'none'
 } else {
     Step "Adding a logon task so the server starts when you sign in"
     try {
@@ -123,7 +123,7 @@ if ($env:BR_NO_AUTOSTART) {
             -Description "Browser Recall Server (recorder, MCP, extension hub) on 127.0.0.1:$Port" -Force | Out-Null
         Remove-Item $Startup -ErrorAction SilentlyContinue
         Start-ScheduledTask -TaskName $TaskName
-        $Autostart = "Task Scheduler task '$TaskName'"
+        $Autostart = "Task Scheduler task '$TaskName'"; $Kind = 'schtasks'
     } catch {
         Warn "Task Scheduler unavailable ($($_.Exception.Message)); using the Startup folder instead"
         # VBScript runs pythonw with no window: Run """<pythonw>"" -X utf8 ""<launch.py>"" --log", 0, False
@@ -131,11 +131,25 @@ if ($env:BR_NO_AUTOSTART) {
                ('sh.Run """{0}"" -X utf8 ""{1}"" --log", 0, False' -f $Pyw, $Launch)
         Set-Content -Path $Startup -Value $vbs -Encoding ASCII
         Start-Process -FilePath $Pyw -ArgumentList $LaunchArgs -WorkingDirectory (Join-Path $BrHome 'server') -WindowStyle Hidden
-        $Autostart = "Startup folder ($Startup)"
+        $Autostart = "Startup folder ($Startup)"; $Kind = 'startup'
     }
 }
 
-# ---------------------------------------------------------------------------------------------- 6. health
+# ---------------------------------------------------------------------------------------------- 6. CLI
+@{ port = $Port; service = $Service; autostart = $Kind; task = $TaskName; log = $Log } | ConvertTo-Json |
+    Set-Content -Path (Join-Path $BrHome 'install.json') -Encoding UTF8
+$BinDir = Join-Path $env:USERPROFILE '.local\bin'
+New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+$CliName = if ($Service -ne 'browser-recall') { $Service } else { 'browser-recall' }
+Set-Content -Path (Join-Path $BinDir "$CliName.cmd") -Encoding ASCII -Value (
+    "@echo off`r`n`"$Py`" -X utf8 `"$(Join-Path $BrHome 'server\cli.py')`" %*")
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+if (-not (($userPath -split ';') -contains $BinDir)) {
+    [Environment]::SetEnvironmentVariable('Path', (($userPath.TrimEnd(';') + ';' + $BinDir).TrimStart(';')), 'User')
+    Write-Host "added $BinDir to your PATH (open a new terminal to use '$CliName')"
+}
+
+# ---------------------------------------------------------------------------------------------- 7. health
 Step "Waiting for the server on http://127.0.0.1:$Port"
 $ok = $false
 for ($i = 0; $i -lt 40; $i++) {
@@ -144,7 +158,16 @@ for ($i = 0; $i -lt 40; $i++) {
 }
 if ($ok) { Write-Host "server is running" } else { Warn "server did not answer yet; check the log: $Log" }
 
-# ---------------------------------------------------------------------------------------------- 7. browser
+# ---------------------------------------------------------------------------------------------- 8. MCP for AI agents
+if (-not $env:BR_NO_MCP) {
+    Step "Registering the MCP server with your AI agents"
+    $mcpArgs = @()
+    if ($env:BR_MCP) { $mcpArgs = $env:BR_MCP -split ',' }
+    & $Py -X utf8 (Join-Path $BrHome 'server\cli.py') mcp install @mcpArgs
+    if ($LASTEXITCODE -ne 0) { Warn "some MCP registrations failed; retry with: $CliName mcp install <client>" }
+}
+
+# ---------------------------------------------------------------------------------------------- 9. browser
 $Ext = Join-Path $BrHome 'extension'
 $Browser = $null; $BrowserName = 'Chrome or Brave'; $Scheme = 'chrome'
 $candidates = @(
@@ -166,10 +189,11 @@ if (-not $env:BR_NO_BROWSER) {
 
 Write-Host ""
 Write-Host "Browser Recall is installed." -ForegroundColor Green
-Write-Host "  Server:     http://127.0.0.1:$Port  (autostart: $Autostart)"
-Write-Host "  Log:        $Log"
-Write-Host "  Recordings: $env:USERPROFILE\.local\share\browser-recall\capture.db"
-Write-Host "  Settings:   $env:USERPROFILE\.config\browser-recall\settings.json"
+Write-Host "  Recall Server: http://127.0.0.1:$Port  (autostart: $Autostart)"
+Write-Host "  MCP:           http://127.0.0.1:$Port/mcp  (tools: query, request)"
+Write-Host "  Log:           $Log"
+Write-Host "  Recall DB:     $env:USERPROFILE\.local\share\browser-recall\capture.db"
+Write-Host "  Settings:      $env:USERPROFILE\.config\browser-recall\settings.json"
 Write-Host ""
 Write-Host "Two one-time clicks in $BrowserName (browsers do not let scripts do these):" -ForegroundColor Green
 Write-Host "  1. On $($Scheme)://inspect/#remote-debugging turn on remote debugging, then click Allow when the browser asks"
@@ -178,5 +202,8 @@ Write-Host "  2. On $($Scheme)://extensions turn on Developer mode, click 'Load 
 Write-Host "       $Ext"
 Write-Host "     (the path is already on your clipboard)"
 Write-Host ""
-Write-Host "Then press Alt+Shift+K on any page. Change the AI provider in the extension's Settings."
-Write-Host "Update: run this installer again.   Uninstall: powershell -ExecutionPolicy Bypass -File `"$BrHome\uninstall.ps1`""
+Write-Host "Then press Alt+Shift+K on any page."
+Write-Host ""
+Write-Host "  $CliName status              check everything          $CliName mcp install codex   add MCP to one agent"
+Write-Host "  $CliName provider            change AI provider/key    $CliName logs -f             follow the server log"
+Write-Host "Update: run this installer again.   Uninstall: $CliName uninstall"

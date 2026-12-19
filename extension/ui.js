@@ -671,7 +671,7 @@ function mount() {
   $.recDot = h('i'); $.recTxt = h('span', null, 'Recording');
   $.recBtn.append($.recDot, $.recTxt);
   const footL = h('div', 'foot-l'); footL.append($.chip, $.recBtn);
-  $.off = h('span', 'off', 'Offline', {title: 'Start the server: cd demo/bridge && uv run python server.py'});
+  $.off = h('span', 'off', 'Offline', {title: 'Recall Server offline. Start it: browser-recall start'});
   $.btnHist = h('button', 'qlink', 'History', {type: 'button', title: 'Open chronological browsing history'});
   $.btnTasks = h('button', 'qlink', 'Tasks', {type: 'button', title: 'Open all tasks & traces'});
   $.more = h('button', 'ib more', null, {type: 'button', 'aria-label': 'More', 'aria-haspopup': 'menu', 'aria-expanded': 'false'});
@@ -1186,7 +1186,7 @@ function submit(text) {
   text = (text || '').trim();
   if (!text || S.submitting) return;
   if (S.run && S.run.running) return;
-  if (S.connected === false) return showNote('The server is offline. Start it: cd demo/bridge && uv run python server.py', true);
+  if (S.connected === false) return showNote('The Recall Server is offline. Start it: browser-recall start', true);
   S.submitting = true; S.note = '';
   const isFollowup = !!(S.run && turnsOf(S.run).length);
   if (isFollowup) {

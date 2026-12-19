@@ -8,7 +8,7 @@ A local browser activity recorder and API-replay daemon — observes the authent
 >
 > *Post-training Inkling 2 Mini with Halo offline GRPO cut browser UI actions in half while raising clean solve rate across RecallBench held-out workflows.*
 
-## Install (one command: server + extension + autostart)
+## Install (one command: Recall Server + Recall DB + Recall Extension + MCP + autostart)
 
 **macOS / Linux**
 
@@ -22,25 +22,55 @@ curl -fsSL https://raw.githubusercontent.com/kdcyberdude/browser-recall/main/ins
 powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/kdcyberdude/browser-recall/main/install.ps1 | iex"
 ```
 
+| Part | What it is | Where it ends up |
+|---|---|---|
+| **Recall Server** | One background process: records your browser over CDP, serves MCP at `http://127.0.0.1:8765/mcp` (tools `query`, `request`) and the extension at `ws://127.0.0.1:8765/ws` | `~/.browser-recall/server`, starts at login |
+| **Recall DB** | SQLite file with the recordings; written only by the Recall Server | `~/.local/share/browser-recall/capture.db` |
+| **Recall Extension** | Chrome/Brave overlay: command bar, voice, History, Tasks, Settings | `~/.browser-recall/extension` (Load unpacked) |
+| **MCP for AI agents** | The Recall Server's `/mcp` registered with Antigravity, Claude Code, Codex, Cursor, Gemini CLI, VS Code, Windsurf, Claude Desktop (whichever are installed) | each agent's own config |
+
 The installer:
 
-1. installs [uv](https://docs.astral.sh/uv/) (which fetches Python 3.11+ if needed) and puts Browser Recall in `~/.browser-recall`;
-2. installs the **Browser Recall Server** (`server/`: pure-CDP recorder into SQLite, the 2-tool MCP at `http://127.0.0.1:8765/mcp`, and the extension hub at `ws://127.0.0.1:8765/ws`);
-3. asks which AI provider the agent should use (OpenAI, Anthropic, or any OpenAI-compatible API) and saves the key to `~/.config/browser-recall/settings.json` (mode 600). You can change it later in the extension's Settings;
-4. starts the server now and at every login (systemd user service on Linux, LaunchAgent on macOS, Task Scheduler on Windows; no admin needed);
-5. opens the two browser pages that need one click each, because Chrome and Brave don't let scripts do these:
+1. installs [uv](https://docs.astral.sh/uv/) (which fetches Python 3.11+ if needed) and puts everything in `~/.browser-recall`;
+2. asks which AI provider the agent uses (OpenAI, Anthropic, or any OpenAI-compatible API) and saves the key to `~/.config/browser-recall/settings.json` (mode 600);
+3. starts the Recall Server now and at every login (systemd user service on Linux, LaunchAgent on macOS, Task Scheduler on Windows; no admin needed);
+4. registers the MCP server with every AI agent it finds;
+5. adds the `browser-recall` command and opens the two browser pages that need one click each (Chrome and Brave don't let scripts do these):
    - `chrome://inspect/#remote-debugging` (or `brave://…`): turn on remote debugging, then click **Allow** when the browser asks;
-   - `chrome://extensions`: turn on **Developer mode**, click **Load unpacked**, and pick `~/.browser-recall/extension` (the path is copied to the clipboard).
+   - `chrome://extensions`: turn on **Developer mode**, click **Load unpacked**, pick `~/.browser-recall/extension` (the path is on the clipboard).
 
-Then press **Alt+Shift+K** (**Cmd+Shift+K** on Mac) on any page. Run the installer again to update; your recordings and settings are kept. Uninstall with `bash ~/.browser-recall/uninstall.sh` or `powershell -ExecutionPolicy Bypass -File $HOME\.browser-recall\uninstall.ps1` (add `--purge` / `-Purge` to delete data too).
+Then press **Alt+Shift+K** (**Cmd+Shift+K** on Mac) on any page. Run the installer again to update; recordings and settings are kept.
 
-Options are environment variables, for example `BR_PORT=8800`, `BR_REF=<branch>`, `BR_NO_AUTOSTART=1`, or `BR_PROVIDER=openai BR_API_KEY=… ` for a non-interactive install (see the header of [install.sh](install.sh)). Server log: `~/.local/share/browser-recall/server.log`.
+### The `browser-recall` command
+
+```bash
+browser-recall status                    # Recall Server, browser connection, AI provider, Recall DB, MCP registrations
+browser-recall start | stop | restart
+browser-recall logs -f
+browser-recall provider                  # change AI provider / API key
+browser-recall mcp install               # register MCP with every AI agent found
+browser-recall mcp install claude-code   # ...or just one: antigravity, claude-code, codex, cursor,
+browser-recall mcp uninstall codex       #    gemini-cli, vscode, windsurf, claude-desktop
+browser-recall mcp status
+browser-recall uninstall [--purge]       # --purge also deletes the Recall DB and settings
+```
+
+Any other MCP client: add the Streamable HTTP server `http://127.0.0.1:8765/mcp`, or for stdio-only clients run
+`~/.browser-recall/server/.venv/bin/python ~/.browser-recall/server/mcp_stdio.py`. `/mcp` only accepts local clients:
+requests from web pages (any `Origin` other than the extension) or with a non-local `Host` are refused.
+
+Installer options are environment variables: `BR_PORT=8800`, `BR_REF=<branch>`, `BR_MCP=claude-code,codex` (only these agents),
+`BR_NO_MCP=1`, `BR_NO_AUTOSTART=1`, `BR_PROVIDER=openai BR_API_KEY=…` for a non-interactive install (see the header of
+[install.sh](install.sh)). Server log: `~/.local/share/browser-recall/server.log`.
+
+### Repository layout
 
 | Folder | What it is |
 |---|---|
-| `extension/` | Chrome/Brave MV3 extension: command-bar overlay, voice, History, Tasks, Settings |
-| `server/` | Browser Recall Server (Python, FastAPI) plus the `recall_agent.harness` modules it uses |
-| `daemon/`, `mcp/`, `knowledge/`, … | The original Node.js recorder daemon described below (the server still reads `daemon/replay-page-js.json`) |
+| `extension/` | Recall Extension (MV3, plain JS, no build step) |
+| `server/` | Recall Server (Python, FastAPI) + `recall_agent.harness` (CDP recorder, Recall DB store, MCP tools) + `cli.py`, `mcp_install.py`, `mcp_stdio.py` |
+| `daemon/`, `mcp/`, `knowledge/`, `storage/`, … | Original Node.js recorder daemon and its stdio MCP server, documented below. Not installed by default; the Recall Server replaces it and only reads `daemon/replay-page-js.json` |
+| `install.sh`, `install.ps1`, `uninstall.*` | Installers |
 
 `extension/` and `server/` are synced from the Halo workspace with `scripts/sync-from-halo.sh`.
 

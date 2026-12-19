@@ -1,4 +1,4 @@
-"""Model providers for the bridge: which model drives a task, and how it is reached.
+"""Model providers for the Recall Server: which model drives a task, and how it is reached.
 
   openai     OpenAI API (GPT-6 / GPT-5 / GPT-4.1 / o-series) — Responses API for GPT-5+/6+/o*, Chat Completions for GPT-4*.
   anthropic  Anthropic API (Claude Sonnet / Opus / Haiku) — native Messages API with tool calling.
@@ -26,7 +26,7 @@ from openai import AsyncOpenAI
 
 
 def load_dotenv() -> None:
-    """Load key=value pairs from demo/bridge/.env and repo root .env without overwriting existing env vars."""
+    """Load key=value pairs from server/.env (demo/bridge/.env in Halo) and the parent .env without overwriting existing env vars."""
     here = Path(__file__).resolve().parent
     for cand in (here / ".env", here.parents[1] / ".env"):
         if not cand.is_file():
