@@ -8,6 +8,42 @@ A local browser activity recorder and API-replay daemon — observes the authent
 >
 > *Post-training Inkling 2 Mini with Halo offline GRPO cut browser UI actions in half while raising clean solve rate across RecallBench held-out workflows.*
 
+## Install (one command: server + extension + autostart)
+
+**macOS / Linux**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kdcyberdude/browser-recall/main/install.sh | bash
+```
+
+**Windows** (PowerShell)
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/kdcyberdude/browser-recall/main/install.ps1 | iex"
+```
+
+The installer:
+
+1. installs [uv](https://docs.astral.sh/uv/) (which fetches Python 3.11+ if needed) and puts Browser Recall in `~/.browser-recall`;
+2. installs the **Browser Recall Server** (`server/`: pure-CDP recorder into SQLite, the 2-tool MCP at `http://127.0.0.1:8765/mcp`, and the extension hub at `ws://127.0.0.1:8765/ws`);
+3. asks which AI provider the agent should use (OpenAI, Anthropic, or any OpenAI-compatible API) and saves the key to `~/.config/browser-recall/settings.json` (mode 600). You can change it later in the extension's Settings;
+4. starts the server now and at every login (systemd user service on Linux, LaunchAgent on macOS, Task Scheduler on Windows; no admin needed);
+5. opens the two browser pages that need one click each, because Chrome and Brave don't let scripts do these:
+   - `chrome://inspect/#remote-debugging` (or `brave://…`): turn on remote debugging, then click **Allow** when the browser asks;
+   - `chrome://extensions`: turn on **Developer mode**, click **Load unpacked**, and pick `~/.browser-recall/extension` (the path is copied to the clipboard).
+
+Then press **Alt+Shift+K** (**Cmd+Shift+K** on Mac) on any page. Run the installer again to update; your recordings and settings are kept. Uninstall with `bash ~/.browser-recall/uninstall.sh` or `powershell -ExecutionPolicy Bypass -File $HOME\.browser-recall\uninstall.ps1` (add `--purge` / `-Purge` to delete data too).
+
+Options are environment variables, for example `BR_PORT=8800`, `BR_REF=<branch>`, `BR_NO_AUTOSTART=1`, or `BR_PROVIDER=openai BR_API_KEY=… ` for a non-interactive install (see the header of [install.sh](install.sh)). Server log: `~/.local/share/browser-recall/server.log`.
+
+| Folder | What it is |
+|---|---|
+| `extension/` | Chrome/Brave MV3 extension: command-bar overlay, voice, History, Tasks, Settings |
+| `server/` | Browser Recall Server (Python, FastAPI) plus the `recall_agent.harness` modules it uses |
+| `daemon/`, `mcp/`, `knowledge/`, … | The original Node.js recorder daemon described below (the server still reads `daemon/replay-page-js.json`) |
+
+`extension/` and `server/` are synced from the Halo workspace with `scripts/sync-from-halo.sh`.
+
 ## What Recall Does
 
 Recall connects to a running Chromium-based browser via the Chrome DevTools Protocol (CDP) and silently records a rich, structured log of all browser activity:

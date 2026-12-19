@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Browser Recall",
+  "icons": {"16": "icon16.png", "32": "icon32.png", "48": "icon48.png", "128": "icon128.png"},
+  "version": "1.0.0",
+  "description": "Minimal floating interface for the Browser Recall agent and CDP recordings.",
+  "minimum_chrome_version": "116",
+  "permissions": ["scripting", "tabs", "storage", "offscreen"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "background": {"service_worker": "background.js"},
+  "options_page": "options.html",
+  "action": {"default_title": "Open Browser Recall"},
+  "commands": {
+    "toggle-overlay": {"suggested_key": {"default": "Alt+Shift+K", "mac": "Command+Shift+K"}, "description": "Open or close Browser Recall"}
+  },
+  "content_scripts": [
+    {"matches": ["http://*/*", "https://*/*"], "js": ["ui.js"], "run_at": "document_start"}
+  ]
+}

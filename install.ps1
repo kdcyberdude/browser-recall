@@ -1,0 +1,182 @@
+# Browser Recall one-step installer for Windows (PowerShell 5.1+).
+#
+#   powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/kdcyberdude/browser-recall/main/install.ps1 | iex"
+#
+# Installs the Browser Recall Server (recorder DB + MCP + extension hub) and the Chrome/Brave extension files into
+# %USERPROFILE%\.browser-recall, starts the server at every logon (Task Scheduler, no admin needed; Startup-folder
+# fallback), asks for the AI provider API key, then opens the two browser pages that need one click each.
+# Re-running it updates an existing install and keeps your recordings and settings.
+#
+# Options (environment variables): BR_HOME, BR_REPO, BR_REF, BR_SOURCE, BR_PORT, BR_PROVIDER, BR_API_KEY, BR_MODEL,
+# BR_BASE_URL, BR_NO_AUTOSTART=1, BR_NO_BROWSER=1, BR_SERVICE_NAME   (same meaning as in install.sh)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+function Opt($name, $default) { $v = [Environment]::GetEnvironmentVariable($name); if ($v) { $v } else { $default } }
+function Step($msg) { Write-Host ""; Write-Host "==> $msg" -ForegroundColor Cyan }
+function Warn($msg) { Write-Host "warning: $msg" -ForegroundColor Yellow }
+
+$BrHome  = Opt 'BR_HOME' (Join-Path $env:USERPROFILE '.browser-recall')
+$Repo    = Opt 'BR_REPO' 'kdcyberdude/browser-recall'
+$Ref     = Opt 'BR_REF' 'main'
+$Port    = Opt 'BR_PORT' '8765'
+$Service = Opt 'BR_SERVICE_NAME' 'browser-recall'
+$TaskName = "Browser Recall Server" + $(if ($Service -ne 'browser-recall') { " ($Service)" } else { "" })
+$Log     = Opt 'BROWSER_RECALL_LOG' (Join-Path $env:USERPROFILE '.local\share\browser-recall\server.log')
+$Startup = Join-Path ([Environment]::GetFolderPath('Startup')) "$Service.vbs"
+
+# ---------------------------------------------------------------------------------------------- 1. uv (Python)
+Step "Checking uv (Python package manager)"
+$env:Path = "$env:USERPROFILE\.local\bin;$env:USERPROFILE\.cargo\bin;$env:Path"
+if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
+    Write-Host "Installing uv..."
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://astral.sh/uv/install.ps1 | iex" | Out-Null
+    $env:Path = "$env:USERPROFILE\.local\bin;$env:Path"
+    if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { throw "uv install failed; see https://docs.astral.sh/uv/getting-started/installation/" }
+}
+Write-Host (uv --version)
+
+# ---------------------------------------------------------------------------------------------- 2. code
+function Stop-Server {
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $pat = [regex]::Escape((Join-Path $BrHome 'server\launch.py'))
+    Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine -match $pat } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Milliseconds 500
+}
+
+Step "Getting Browser Recall into $BrHome"
+$Source = Opt 'BR_SOURCE' ''
+if (-not $Source -and $PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot 'server\server.py'))) { $Source = $PSScriptRoot }
+$Stage = Join-Path ([IO.Path]::GetTempPath()) ("browser-recall-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $Stage | Out-Null
+try {
+    $Src = Join-Path $Stage 'src'
+    if ($Source) {
+        Write-Host "from local checkout $Source"
+        New-Item -ItemType Directory -Path $Src | Out-Null
+        robocopy $Source $Src /E /NFL /NDL /NJH /NJS /NP /XD .git node_modules .venv __pycache__ .pytest_cache | Out-Null
+        if ($LASTEXITCODE -ge 8) { throw "copy from $Source failed (robocopy $LASTEXITCODE)" }
+    } else {
+        Write-Host "downloading github.com/$Repo ($Ref)"
+        $zip = Join-Path $Stage 'src.zip'
+        Invoke-WebRequest -UseBasicParsing -Uri "https://codeload.github.com/$Repo/zip/$Ref" -OutFile $zip
+        Expand-Archive -Path $zip -DestinationPath (Join-Path $Stage 'x')
+        Move-Item (Get-ChildItem (Join-Path $Stage 'x') -Directory | Select-Object -First 1).FullName $Src
+    }
+    if (-not (Test-Path (Join-Path $Src 'server\server.py'))) { throw "download does not contain server\server.py (wrong BR_REPO/BR_REF?)" }
+
+    Stop-Server
+    if (Test-Path (Join-Path $BrHome 'server\.venv')) { Move-Item (Join-Path $BrHome 'server\.venv') (Join-Path $Src 'server\.venv') }
+    foreach ($keep in @('.env', 'server\.env')) {
+        if (Test-Path (Join-Path $BrHome $keep)) { Copy-Item (Join-Path $BrHome $keep) (Join-Path $Src $keep) -Force }
+    }
+    if (Test-Path $BrHome) { Remove-Item -Recurse -Force $BrHome }
+    New-Item -ItemType Directory -Force -Path (Split-Path $BrHome) | Out-Null
+    Move-Item $Src $BrHome
+} finally {
+    Remove-Item -Recurse -Force $Stage -ErrorAction SilentlyContinue
+}
+
+# ---------------------------------------------------------------------------------------------- 3. Python deps
+Step "Installing server dependencies (Python 3.11+ is downloaded if needed)"
+uv sync --project (Join-Path $BrHome 'server') --frozen --no-dev --quiet
+if ($LASTEXITCODE -ne 0) { throw "uv sync failed" }
+$Py  = Join-Path $BrHome 'server\.venv\Scripts\python.exe'
+$Pyw = Join-Path $BrHome 'server\.venv\Scripts\pythonw.exe'
+if (-not (Test-Path $Pyw)) { $Pyw = $Py }
+
+# ---------------------------------------------------------------------------------------------- 4. AI provider
+Step "AI provider for the Browser Recall agent"
+Push-Location (Join-Path $BrHome 'server')
+try { & $Py setup_provider.py --if-unset; if ($LASTEXITCODE -ne 0) { Warn "provider setup failed; use the extension's Settings" } }
+finally { Pop-Location }
+
+# ---------------------------------------------------------------------------------------------- 5. autostart
+# Environment for the server: persisted as user variables only when they differ from the defaults.
+# (launch.py sets BROWSER_RECALL_DIR itself; -X utf8 because Windows Python defaults to the ANSI code page.)
+$env:BRIDGE_PORT = $Port
+if ($Port -ne '8765') { [Environment]::SetEnvironmentVariable('BRIDGE_PORT', $Port, 'User') }
+else { [Environment]::SetEnvironmentVariable('BRIDGE_PORT', $null, 'User') }
+New-Item -ItemType Directory -Force -Path (Split-Path $Log) | Out-Null
+$Launch = Join-Path $BrHome 'server\launch.py'
+$LaunchArgs = "-X utf8 `"$Launch`" --log"
+$Autostart = ''
+
+if ($env:BR_NO_AUTOSTART) {
+    Step "Starting the server (autostart skipped: BR_NO_AUTOSTART)"
+    Start-Process -FilePath $Pyw -ArgumentList $LaunchArgs -WorkingDirectory (Join-Path $BrHome 'server') -WindowStyle Hidden
+    $Autostart = 'none (started once)'
+} else {
+    Step "Adding a logon task so the server starts when you sign in"
+    try {
+        $action   = New-ScheduledTaskAction -Execute $Pyw -Argument $LaunchArgs -WorkingDirectory (Join-Path $BrHome 'server')
+        $trigger  = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
+                        -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
+                        -MultipleInstances IgnoreNew
+        $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal `
+            -Description "Browser Recall Server (recorder, MCP, extension hub) on 127.0.0.1:$Port" -Force | Out-Null
+        Remove-Item $Startup -ErrorAction SilentlyContinue
+        Start-ScheduledTask -TaskName $TaskName
+        $Autostart = "Task Scheduler task '$TaskName'"
+    } catch {
+        Warn "Task Scheduler unavailable ($($_.Exception.Message)); using the Startup folder instead"
+        # VBScript runs pythonw with no window: Run """<pythonw>"" -X utf8 ""<launch.py>"" --log", 0, False
+        $vbs = 'Set sh = CreateObject("WScript.Shell")' + "`r`n" + ('sh.CurrentDirectory = "{0}"' -f (Join-Path $BrHome 'server')) + "`r`n" +
+               ('sh.Run """{0}"" -X utf8 ""{1}"" --log", 0, False' -f $Pyw, $Launch)
+        Set-Content -Path $Startup -Value $vbs -Encoding ASCII
+        Start-Process -FilePath $Pyw -ArgumentList $LaunchArgs -WorkingDirectory (Join-Path $BrHome 'server') -WindowStyle Hidden
+        $Autostart = "Startup folder ($Startup)"
+    }
+}
+
+# ---------------------------------------------------------------------------------------------- 6. health
+Step "Waiting for the server on http://127.0.0.1:$Port"
+$ok = $false
+for ($i = 0; $i -lt 40; $i++) {
+    try { if ((Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 2).ok) { $ok = $true; break } } catch {}
+    Start-Sleep -Milliseconds 500
+}
+if ($ok) { Write-Host "server is running" } else { Warn "server did not answer yet; check the log: $Log" }
+
+# ---------------------------------------------------------------------------------------------- 7. browser
+$Ext = Join-Path $BrHome 'extension'
+$Browser = $null; $BrowserName = 'Chrome or Brave'; $Scheme = 'chrome'
+$candidates = @(
+    @{ Name = 'Google Chrome'; Scheme = 'chrome'; Paths = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe", "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe") },
+    @{ Name = 'Brave'; Scheme = 'brave'; Paths = @("$env:ProgramFiles\BraveSoftware\Brave-Browser\Application\brave.exe", "${env:ProgramFiles(x86)}\BraveSoftware\Brave-Browser\Application\brave.exe", "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\Application\brave.exe") }
+)
+foreach ($c in $candidates) {
+    $hit = $c.Paths | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+    if ($hit) { $Browser = $hit; $BrowserName = $c.Name; $Scheme = $c.Scheme; break }
+}
+if (-not $env:BR_NO_BROWSER) {
+    try { Set-Clipboard -Value $Ext } catch {}
+    if ($Browser) {
+        Start-Process -FilePath $Browser -ArgumentList "$($Scheme)://inspect/#remote-debugging"
+        Start-Sleep -Seconds 1
+        Start-Process -FilePath $Browser -ArgumentList "$($Scheme)://extensions"
+    }
+}
+
+Write-Host ""
+Write-Host "Browser Recall is installed." -ForegroundColor Green
+Write-Host "  Server:     http://127.0.0.1:$Port  (autostart: $Autostart)"
+Write-Host "  Log:        $Log"
+Write-Host "  Recordings: $env:USERPROFILE\.local\share\browser-recall\capture.db"
+Write-Host "  Settings:   $env:USERPROFILE\.config\browser-recall\settings.json"
+Write-Host ""
+Write-Host "Two one-time clicks in $BrowserName (browsers do not let scripts do these):" -ForegroundColor Green
+Write-Host "  1. On $($Scheme)://inspect/#remote-debugging turn on remote debugging, then click Allow when the browser asks"
+Write-Host "     to let Browser Recall connect. This is how the server records your browsing."
+Write-Host "  2. On $($Scheme)://extensions turn on Developer mode, click 'Load unpacked' and choose:"
+Write-Host "       $Ext"
+Write-Host "     (the path is already on your clipboard)"
+Write-Host ""
+Write-Host "Then press Alt+Shift+K on any page. Change the AI provider in the extension's Settings."
+Write-Host "Update: run this installer again.   Uninstall: powershell -ExecutionPolicy Bypass -File `"$BrHome\uninstall.ps1`""

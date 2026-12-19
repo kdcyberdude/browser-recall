@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Browser Recall · History</title>
+  <meta name="color-scheme" content="light dark">
+  <link rel="stylesheet" href="history.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <img src="icon48.png" alt="" width="24" height="24">
+      <span>Browser Recall</span>
+    </div>
+    <nav class="nav" aria-label="Views">
+      <a href="history.html" class="active">History</a>
+      <a href="run.html">Tasks</a>
+      <a href="options.html">Settings</a>
+    </nav>
+    <div class="top-right">
+      <button id="top-rec-btn" type="button" class="rec-pill off" title="Toggle activity recording" hidden>
+        <i class="rec-dot"></i><span></span>
+      </button>
+      <span id="db-stats" class="pill" hidden></span>
+      <button id="refresh" type="button" class="btn">Refresh</button>
+      <button id="clear-all" type="button" class="btn danger">Clear DB</button>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="side-sec">
+        <button id="all-activity" type="button" class="all-btn sel">
+          <span class="all-l">
+            <span class="all-title">All Activity</span>
+            <span id="all-sub" class="all-sub">Chronological sequence</span>
+          </span>
+          <span id="all-time" class="all-time"></span>
+        </button>
+      </div>
+
+      <div class="side-sec">
+        <div class="side-lbl">Time range</div>
+        <div id="range-pills" class="range-pills" role="group" aria-label="Time range">
+          <button type="button" class="rpill active" data-range="all">All</button>
+          <button type="button" class="rpill" data-range="15m">15m</button>
+          <button type="button" class="rpill" data-range="1h">1h</button>
+          <button type="button" class="rpill" data-range="today">Today</button>
+          <button type="button" class="rpill" data-range="24h">24h</button>
+          <button type="button" class="rpill" data-range="7d">7d</button>
+        </div>
+      </div>
+
+      <div class="side-sec sites-head">
+        <div class="side-lbl">Filter by site</div>
+        <input id="host-search" type="search" placeholder="Filter sites…" autocomplete="off" spellcheck="false">
+      </div>
+      <div id="host-list" class="host-list" role="listbox" aria-label="Visited sites"></div>
+    </aside>
+
+    <main class="content">
+      <div id="empty-state" class="empty-state" hidden>
+        <h2>Recorded Activity</h2>
+        <p id="empty-msg">No browsing traffic captured yet. Browse any website with the server running, then click Refresh.</p>
+      </div>
+
+      <div id="detail-view" class="detail-view">
+        <div class="domain-head">
+          <div class="head-titles">
+            <div class="title-row">
+              <h1 id="dom-title">Activity Timeline</h1>
+              <button id="clear-host-filter" type="button" class="filter-clear" hidden>× Show all sites</button>
+            </div>
+            <p id="dom-meta" class="muted"></p>
+          </div>
+          <div class="domain-acts">
+            <div class="seg" role="tablist">
+              <button type="button" role="tab" data-tab="timeline" aria-selected="true">Timeline</button>
+              <button type="button" role="tab" data-tab="requests" aria-selected="false">Requests</button>
+              <button type="button" role="tab" data-tab="cookies" aria-selected="false">Cookies</button>
+            </div>
+            <button id="sort-toggle" type="button" class="btn" title="Toggle chronological order">Newest ↓</button>
+            <button id="clear-host" type="button" class="btn danger" hidden>Clear site</button>
+          </div>
+        </div>
+
+        <div id="filter-bar" class="req-bar">
+          <input id="req-search" type="search" placeholder="Search URL, site, action, method, or status…" autocomplete="off" spellcheck="false">
+          <div id="filter-chips" class="req-filters" role="group" aria-label="Filters"></div>
+        </div>
+
+        <div id="main-split" class="req-split single">
+          <section id="tab-timeline" class="pane"></section>
+
+          <section id="tab-requests" class="pane" hidden>
+            <div class="req-table-wrap">
+              <div id="req-head-row" class="req-head-row">
+                <span>Time</span><span>Method</span><span>Status</span><span class="col-host">Site</span><span>Name</span><span>Type</span><span class="r">Size</span>
+              </div>
+              <div id="req-list" class="req-list"></div>
+            </div>
+          </section>
+
+          <section id="tab-cookies" class="pane" hidden></section>
+
+          <div id="req-inspector" class="inspector" hidden></div>
+        </div>
+      </div>
+    </main>
+  </div>
+  <script src="history.js"></script>
+</body>
+</html>
