@@ -15,6 +15,7 @@
 #   BR_PORT=8765                   server port (the extension's default is 8765)
 #   BR_PROVIDER, BR_API_KEY, BR_MODEL, BR_BASE_URL   set the AI provider without prompting
 #   BR_MCP=claude-code,codex       which AI agents get the MCP server (default: every one found; BR_NO_MCP=1 for none)
+#   BR_BROWSER=brave|chrome|chromium   only set up this browser (default: every one installed)
 #   BR_NO_AUTOSTART=1  BR_NO_BROWSER=1  BR_SERVICE_NAME=browser-recall
 set -euo pipefail
 
@@ -222,24 +223,38 @@ if [ -z "${BR_NO_MCP:-}" ]; then
   "$PY" "$BR_HOME/server/cli.py" mcp install ${MCP_ARGS//,/ } || warn "some MCP registrations failed; retry with: $CLI_NAME mcp install <client>"
 fi
 
-# ------------------------------------------------------------------------------------------------ 9. browser
+# ------------------------------------------------------------------------------------------------ 9. browsers
+# Every installed Brave / Chrome / Chromium gets its two setup pages (BR_BROWSER=brave|chrome|chromium to pick one).
+# Entries: "Name|url-scheme|launcher" (launcher: a macOS app name, or a Linux command that takes a URL).
 EXT="$BR_HOME/extension"
-BROWSER=""; BROWSER_NAME=""; SCHEME="chrome"
+BROWSERS=()
 if [ "$OS" = Darwin ]; then
-  for app in "Google Chrome" "Brave Browser" "Chromium"; do
-    if [ -d "/Applications/$app.app" ] || [ -d "$HOME/Applications/$app.app" ]; then BROWSER="$app"; BROWSER_NAME="$app"; break; fi
+  for e in "Brave|brave|Brave Browser" "Chrome|chrome|Google Chrome" "Chromium|chrome|Chromium"; do
+    app="${e##*|}"
+    if [ -d "/Applications/$app.app" ] || [ -d "$HOME/Applications/$app.app" ]; then BROWSERS+=("$e"); fi
   done
 else
-  for b in google-chrome google-chrome-stable brave-browser brave chromium chromium-browser; do
-    if have "$b"; then BROWSER="$b"; BROWSER_NAME="$b"; break; fi
-  done
+  pick() { for c in "$@"; do if have "${c%% *}"; then echo "$c"; return 0; fi; done; return 0; }
+  flat() { if have flatpak && flatpak info "$1" >/dev/null 2>&1; then echo "flatpak run $1"; fi; return 0; }
+  b=$(pick brave-browser brave-browser-stable brave); [ -z "$b" ] && b=$(flat com.brave.Browser)
+  [ -n "$b" ] && BROWSERS+=("Brave|brave|$b")
+  b=$(pick google-chrome google-chrome-stable); [ -z "$b" ] && b=$(flat com.google.Chrome)
+  [ -n "$b" ] && BROWSERS+=("Chrome|chrome|$b")
+  b=$(pick chromium chromium-browser); [ -z "$b" ] && b=$(flat org.chromium.Chromium)
+  [ -n "$b" ] && BROWSERS+=("Chromium|chrome|$b")
 fi
-case "$BROWSER_NAME" in *rave*) SCHEME="brave";; esac
+if [ -n "${BR_BROWSER:-}" ]; then
+  keep=(); for e in ${BROWSERS[@]+"${BROWSERS[@]}"}; do
+    n="${e%%|*}"; [ "$(printf '%s' "$n" | tr 'A-Z' 'a-z')" = "$(printf '%s' "$BR_BROWSER" | tr 'A-Z' 'a-z')" ] && keep+=("$e")
+  done; BROWSERS=(${keep[@]+"${keep[@]}"})
+fi
 
-open_url() {  # open a chrome:// page in the detected browser (xdg-open/open cannot route chrome:// URLs)
-  [ -n "$BROWSER" ] || return 0
-  if [ "$OS" = Darwin ]; then open -a "$BROWSER" "$1" >/dev/null 2>&1 || true
-  else nohup "$BROWSER" "$1" >/dev/null 2>&1 & fi
+open_url() {  # open_url LAUNCHER URL: chrome:// and brave:// pages must go to the browser itself, not xdg-open/open
+  if [ "$OS" = Darwin ]; then open -a "$1" "$2" >/dev/null 2>&1 || true
+  else
+    # shellcheck disable=SC2086
+    nohup $1 "$2" >/dev/null 2>&1 &
+  fi
 }
 
 if [ -z "${BR_NO_BROWSER:-}" ]; then
@@ -247,10 +262,20 @@ if [ -z "${BR_NO_BROWSER:-}" ]; then
   elif have wl-copy; then printf '%s' "$EXT" | wl-copy 2>/dev/null || true
   elif have xclip; then printf '%s' "$EXT" | xclip -selection clipboard 2>/dev/null || true
   fi
-  open_url "$SCHEME://inspect/#remote-debugging"
-  sleep 1
-  open_url "$SCHEME://extensions"
+  for e in ${BROWSERS[@]+"${BROWSERS[@]}"}; do
+    IFS='|' read -r _ scheme launcher <<<"$e"
+    open_url "$launcher" "$scheme://inspect/#remote-debugging"; sleep 1
+    open_url "$launcher" "$scheme://extensions"; sleep 1
+  done
 fi
+
+NAMES=""; for e in ${BROWSERS[@]+"${BROWSERS[@]}"}; do NAMES="${NAMES:+$NAMES and }${e%%|*}"; done
+SETUP=""
+for e in ${BROWSERS[@]+"${BROWSERS[@]}"}; do
+  IFS='|' read -r name scheme _ <<<"$e"
+  SETUP+="  $name:  $scheme://inspect/#remote-debugging   and   $scheme://extensions"$'\n'
+done
+[ -n "$SETUP" ] || SETUP="  (no Brave, Chrome or Chromium found: install one, then use brave:// or chrome:// below)"$'\n'
 
 cat <<EOF
 
@@ -261,10 +286,11 @@ $(bold "Browser Recall is installed.")
   Recall DB:     ~/.local/share/browser-recall/capture.db
   Settings:      ~/.config/browser-recall/settings.json
 
-$(bold "Two one-time clicks in ${BROWSER_NAME:-Chrome or Brave}") (browsers do not let scripts do these):
-  1. On $SCHEME://inspect/#remote-debugging turn on remote debugging, then click Allow when the browser asks
-     to let Browser Recall connect. This is how the server records your browsing.
-  2. On $SCHEME://extensions turn on Developer mode, click "Load unpacked" and choose:
+$(bold "Two one-time clicks in ${NAMES:-your browser}") (browsers do not let scripts do these):
+$SETUP
+  1. On the inspect page turn on remote debugging, then click Allow when the browser asks to let Browser Recall
+     connect. This is how the server records your browsing (one browser at a time; Brave is tried first).
+  2. On the extensions page turn on Developer mode, click "Load unpacked" and choose:
        $EXT
      (the path is on your clipboard if a clipboard tool was found)
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 import getpass
 import os
 import sys
+from pathlib import Path
 
 import providers
 
@@ -32,6 +33,43 @@ def save(st: providers.Settings, pid: str, key: str, model: str = "", base_url: 
 def ask(prompt: str, default: str = "") -> str:
     v = input(f"{prompt}{f' [{default}]' if default else ''}: ").strip()
     return v or default
+
+
+ENV_FILE = Path(os.environ.get("BROWSER_RECALL_ENV", Path.home() / ".config/browser-recall/service.env"))
+
+
+def _env_file() -> dict[str, str]:
+    out = {}
+    if ENV_FILE.is_file():
+        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.removeprefix("export ").split("=", 1)
+                out[k.strip()] = v.strip()
+    return out
+
+
+def voice_configured(st: providers.Settings) -> bool:
+    env = {**_env_file(), **os.environ}
+    return bool(env.get("STT_BASE_URL") or env.get("STT_API_KEY") or env.get("OPENAI_API_KEY")
+                or st.data["endpoints"].get("openai", {}).get("api_key"))
+
+
+def offer_voice_key(st: providers.Settings) -> None:
+    """Brave has no built-in speech service, so its voice input goes through the Recall Server's speech-to-text."""
+    if voice_configured(st):
+        return
+    print("\nVoice input in Brave needs speech-to-text (Chrome has it built in). Paste an OpenAI API key to enable it,")
+    key = getpass.getpass("or press Enter to skip (input hidden): ").strip()
+    if not key:
+        print("Skipped. You can always type instead, or add STT_API_KEY later in " + str(ENV_FILE))
+        return
+    lines = [ln for ln in (ENV_FILE.read_text(encoding="utf-8").splitlines() if ENV_FILE.is_file() else [])
+             if not ln.removeprefix("export ").split("=", 1)[0].strip() in ("STT_BASE_URL", "STT_MODEL", "STT_API_KEY")]
+    lines += ["STT_BASE_URL=https://api.openai.com/v1", "STT_MODEL=whisper-1", f"STT_API_KEY={key}"]
+    ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
+    ENV_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(ENV_FILE, 0o600)
+    print(f"Saved voice (speech-to-text) settings -> {ENV_FILE}")
 
 
 def main() -> int:
@@ -74,6 +112,7 @@ def main() -> int:
     while not model:
         model = ask("Model", default_model)
     save(st, pid, key, model, base_url)
+    offer_voice_key(st)
     return 0
 
 

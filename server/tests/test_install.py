@@ -98,3 +98,41 @@ def test_mcp_endpoint_rejects_web_pages(tmp_path, monkeypatch):
         assert tc.post("/mcp", content=json.dumps(body), headers={"content-type": "text/plain"}).status_code == 415
         assert tc.post("/mcp", json=body, headers={"host": "evil.example:8765"}).status_code == 403  # DNS rebinding
         assert tc.post("/mcp", json=body, headers={"origin": "chrome-extension://abc"}).status_code == 200
+
+
+def test_brave_voice_uses_openai_key_saved_in_settings(tmp_path, monkeypatch):
+    """Brave has no Web Speech service: transcription falls back to the OpenAI key the installer saved."""
+    import asyncio
+
+    import capture
+    import providers
+    import server
+
+    for v in ("STT_BASE_URL", "STT_API_KEY", "OPENAI_API_KEY"):
+        monkeypatch.delenv(v, raising=False)
+    st = providers.Settings(tmp_path / "s.json")
+    st.set_endpoint("openai", None, "sk-saved", None)
+    seen = {}
+
+    class FakeOpenAI:
+        def __init__(self, base_url, api_key):
+            seen.update(base_url=base_url, api_key=api_key)
+
+            async def create(**kw):
+                return type("R", (), {"text": "hello"})()
+            self.audio = type("A", (), {"transcriptions": type("T", (), {"create": staticmethod(create)})()})()
+
+    monkeypatch.setattr(server, "AsyncOpenAI", FakeOpenAI)
+    srv = server.RecallServer(store=capture.Store(tmp_path / "c.db"), settings=st, cache_dir=tmp_path / "cache",
+                              start_cdp=False)
+    assert asyncio.run(srv.transcribe(b"x", "audio/webm")) == "hello"
+    assert seen == {"base_url": "https://api.openai.com/v1", "api_key": "sk-saved"}
+
+
+def test_recorder_looks_for_brave_first_on_every_platform():
+    from browser_recall import recorder
+
+    files = [str(f) for f in recorder.DEVTOOLS_PORT_FILES]
+    assert "Brave-Browser" in files[0]
+    for frag in ("snap/brave", ".var/app/com.brave.Browser", "Library/Application Support/BraveSoftware/Brave-Browser"):
+        assert any(frag in f for f in files), frag

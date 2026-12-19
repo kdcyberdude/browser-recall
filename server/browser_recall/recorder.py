@@ -40,21 +40,39 @@ from .store import Store, should_record
 
 MAX_BODY_CHARS = 5_000_000
 
-# Candidate DevToolsActivePort files written by Chrome / Brave when remote debugging is enabled
-DEVTOOLS_PORT_FILES = [
-    Path.home() / ".config/BraveSoftware/Brave-Browser/DevToolsActivePort",
-    Path.home() / ".config/google-chrome/DevToolsActivePort",
-    Path.home() / ".config/chromium/DevToolsActivePort",
-    Path.home() / "Library/Application Support/BraveSoftware/Brave-Browser/DevToolsActivePort",
-    Path.home() / "Library/Application Support/Google/Chrome/DevToolsActivePort",
-    Path.home() / "Library/Application Support/Chromium/DevToolsActivePort",
-    Path.home() / "snap/chromium/common/chromium/DevToolsActivePort",
-    *(
-        Path(os.environ["LOCALAPPDATA"]) / sub / "User Data/DevToolsActivePort"
-        for sub in ("BraveSoftware/Brave-Browser", "Google/Chrome", "Chromium")
-        if os.environ.get("LOCALAPPDATA")
-    ),
-]
+# Candidate DevToolsActivePort files written by Brave / Chrome / Chromium when remote debugging is enabled (checked in
+# order: Brave first). Each is the browser's user-data dir: native packages, snap and flatpak on Linux, macOS, Windows.
+def _devtools_port_files() -> list[Path]:
+    h = Path.home()
+    linux = [  # (config dir name under ~/.config, snap name, flatpak app id)
+        ("BraveSoftware/Brave-Browser", "brave", "com.brave.Browser"),
+        ("BraveSoftware/Brave-Browser-Beta", None, None),
+        ("BraveSoftware/Brave-Browser-Nightly", None, None),
+        ("google-chrome", None, "com.google.Chrome"),
+        ("google-chrome-beta", None, None),
+        ("chromium", "chromium", "org.chromium.Chromium"),
+    ]
+    out: list[Path] = []
+    for d, snap, flat in linux:
+        out.append(h / ".config" / d / "DevToolsActivePort")
+        if snap:
+            out.append(h / "snap" / snap / "current" / ".config" / d / "DevToolsActivePort")
+            out.append(h / "snap" / snap / "common" / d / "DevToolsActivePort")
+        if flat:
+            out.append(h / ".var/app" / flat / "config" / d / "DevToolsActivePort")
+    mac = h / "Library/Application Support"
+    out += [mac / d / "DevToolsActivePort" for d in (
+        "BraveSoftware/Brave-Browser", "BraveSoftware/Brave-Browser-Beta", "BraveSoftware/Brave-Browser-Nightly",
+        "Google/Chrome", "Google/Chrome Beta", "Chromium")]
+    if os.environ.get("LOCALAPPDATA"):
+        win = Path(os.environ["LOCALAPPDATA"])
+        out += [win / d / "User Data/DevToolsActivePort" for d in (
+            "BraveSoftware/Brave-Browser", "BraveSoftware/Brave-Browser-Beta", "BraveSoftware/Brave-Browser-Nightly",
+            "Google/Chrome", "Google/Chrome Beta", "Chromium")]
+    return out
+
+
+DEVTOOLS_PORT_FILES = _devtools_port_files()
 
 # Minimal DOM event collector injected into every tab via Page.addScriptToEvaluateOnNewDocument
 EVENT_SCRIPT = r"""(() => {

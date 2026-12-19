@@ -206,13 +206,20 @@ class RecallServer:
         return await self.cdp.http_request(method, url, headers, body, task_id=self._current_task_id)
 
     async def transcribe(self, audio: bytes, mime: str) -> str:
+        """Voice input for browsers without the Web Speech service (Brave): STT_* env, else an OpenAI key from the
+        environment, else the OpenAI key saved in Settings (installer / extension)."""
         if self.stt is None:
             base = os.environ.get("STT_BASE_URL")
             key = os.environ.get("STT_API_KEY") or os.environ.get("OPENAI_API_KEY")
+            if not base and not key:
+                ep = self.settings.endpoint("openai")
+                if ep.get("api_key"):
+                    base, key = ep.get("base_url") or "https://api.openai.com/v1", ep["api_key"]
             if not base and key:
                 base = "https://api.openai.com/v1"
             if not base:
-                raise RuntimeError("speech-to-text is not configured: set STT_BASE_URL/STT_API_KEY or OPENAI_API_KEY")
+                raise RuntimeError("voice input needs speech-to-text: add an OpenAI API key in Settings, or set "
+                                   "STT_BASE_URL / STT_API_KEY in ~/.config/browser-recall/service.env")
             self.stt = AsyncOpenAI(base_url=base, api_key=key or "EMPTY")
         ext = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/wav": "wav"}.get(mime.split(";")[0], "webm")
         r = await self.stt.audio.transcriptions.create(

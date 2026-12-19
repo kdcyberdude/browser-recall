@@ -8,7 +8,7 @@
 # Re-running it updates an existing install and keeps your recordings and settings.
 #
 # Options (environment variables): BR_HOME, BR_REPO, BR_REF, BR_SOURCE, BR_PORT, BR_PROVIDER, BR_API_KEY, BR_MODEL,
-# BR_BASE_URL, BR_MCP, BR_NO_MCP=1, BR_NO_AUTOSTART=1, BR_NO_BROWSER=1, BR_SERVICE_NAME   (same meaning as in install.sh)
+# BR_BASE_URL, BR_MCP, BR_NO_MCP=1, BR_BROWSER, BR_NO_AUTOSTART=1, BR_NO_BROWSER=1, BR_SERVICE_NAME   (as in install.sh)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -177,25 +177,30 @@ if (-not $env:BR_NO_MCP) {
     if ($LASTEXITCODE -ne 0) { Warn "some MCP registrations failed; retry with: $CliName mcp install <client>" }
 }
 
-# ---------------------------------------------------------------------------------------------- 9. browser
+# ---------------------------------------------------------------------------------------------- 9. browsers
+# Every installed Brave / Chrome / Chromium gets its two setup pages (BR_BROWSER=brave|chrome|chromium to pick one).
 $Ext = Join-Path $BrHome 'extension'
-$Browser = $null; $BrowserName = 'Chrome or Brave'; $Scheme = 'chrome'
 $candidates = @(
-    @{ Name = 'Google Chrome'; Scheme = 'chrome'; Paths = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe", "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe") },
-    @{ Name = 'Brave'; Scheme = 'brave'; Paths = @("$env:ProgramFiles\BraveSoftware\Brave-Browser\Application\brave.exe", "${env:ProgramFiles(x86)}\BraveSoftware\Brave-Browser\Application\brave.exe", "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\Application\brave.exe") }
+    @{ Name = 'Brave'; Scheme = 'brave'; Paths = @("$env:ProgramFiles\BraveSoftware\Brave-Browser\Application\brave.exe", "${env:ProgramFiles(x86)}\BraveSoftware\Brave-Browser\Application\brave.exe", "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\Application\brave.exe") },
+    @{ Name = 'Chrome'; Scheme = 'chrome'; Paths = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe", "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe") },
+    @{ Name = 'Chromium'; Scheme = 'chrome'; Paths = @("$env:LOCALAPPDATA\Chromium\Application\chrome.exe", "$env:ProgramFiles\Chromium\Application\chrome.exe") }
 )
+$Browsers = @()
 foreach ($c in $candidates) {
+    if ($env:BR_BROWSER -and ($c.Name -ne $env:BR_BROWSER)) { continue }   # -ne is case-insensitive
     $hit = $c.Paths | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
-    if ($hit) { $Browser = $hit; $BrowserName = $c.Name; $Scheme = $c.Scheme; break }
+    if ($hit) { $Browsers += @{ Name = $c.Name; Scheme = $c.Scheme; Exe = $hit } }
 }
 if (-not $env:BR_NO_BROWSER) {
     try { Set-Clipboard -Value $Ext } catch {}
-    if ($Browser) {
-        Start-Process -FilePath $Browser -ArgumentList "$($Scheme)://inspect/#remote-debugging"
+    foreach ($b in $Browsers) {
+        Start-Process -FilePath $b.Exe -ArgumentList "$($b.Scheme)://inspect/#remote-debugging"
         Start-Sleep -Seconds 1
-        Start-Process -FilePath $Browser -ArgumentList "$($Scheme)://extensions"
+        Start-Process -FilePath $b.Exe -ArgumentList "$($b.Scheme)://extensions"
+        Start-Sleep -Seconds 1
     }
 }
+$BrowserNames = if ($Browsers.Count) { ($Browsers | ForEach-Object { $_.Name }) -join ' and ' } else { 'your browser' }
 
 Write-Host ""
 Write-Host "Browser Recall is installed." -ForegroundColor Green
@@ -205,10 +210,12 @@ Write-Host "  Log:           $Log"
 Write-Host "  Recall DB:     $env:USERPROFILE\.local\share\browser-recall\capture.db"
 Write-Host "  Settings:      $env:USERPROFILE\.config\browser-recall\settings.json"
 Write-Host ""
-Write-Host "Two one-time clicks in $BrowserName (browsers do not let scripts do these):" -ForegroundColor Green
-Write-Host "  1. On $($Scheme)://inspect/#remote-debugging turn on remote debugging, then click Allow when the browser asks"
-Write-Host "     to let Browser Recall connect. This is how the server records your browsing."
-Write-Host "  2. On $($Scheme)://extensions turn on Developer mode, click 'Load unpacked' and choose:"
+Write-Host "Two one-time clicks in $BrowserNames (browsers do not let scripts do these):" -ForegroundColor Green
+foreach ($b in $Browsers) { Write-Host "  $($b.Name):  $($b.Scheme)://inspect/#remote-debugging   and   $($b.Scheme)://extensions" }
+if (-not $Browsers.Count) { Write-Host "  (no Brave, Chrome or Chromium found: install one, then use brave:// or chrome:// below)" }
+Write-Host "  1. On the inspect page turn on remote debugging, then click Allow when the browser asks to let Browser Recall"
+Write-Host "     connect. This is how the server records your browsing (one browser at a time; Brave is tried first)."
+Write-Host "  2. On the extensions page turn on Developer mode, click 'Load unpacked' and choose:"
 Write-Host "       $Ext"
 Write-Host "     (the path is already on your clipboard)"
 Write-Host ""

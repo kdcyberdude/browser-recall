@@ -26,9 +26,9 @@ from openai import AsyncOpenAI
 
 
 def load_dotenv() -> None:
-    """Load key=value pairs from server/.env (demo/bridge/.env in Halo) and the parent .env without overwriting existing env vars."""
+    """Load key=value pairs from server/.env and the checkout root .env without overwriting existing env vars."""
     here = Path(__file__).resolve().parent
-    for cand in (here / ".env", here.parents[1] / ".env"):
+    for cand in (here / ".env", here.parent / ".env"):  # server/.env, then the checkout root
         if not cand.is_file():
             continue
         try:

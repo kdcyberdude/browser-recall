@@ -26,7 +26,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/kdc
 |---|---|---|
 | **Recall Server** | One background process: records your browser over CDP, serves MCP at `http://127.0.0.1:8765/mcp` (tools `query`, `request`) and the extension at `ws://127.0.0.1:8765/ws` | `~/.browser-recall/server`, starts at login |
 | **Recall DB** | SQLite file with the recordings; written only by the Recall Server | `~/.local/share/browser-recall/capture.db` |
-| **Recall Extension** | Chrome/Brave overlay: command bar, voice, History, Tasks, Settings | `~/.browser-recall/extension` (Load unpacked) |
+| **Recall Extension** | Brave/Chrome/Chromium overlay: command bar, voice, History, Tasks, Settings | `~/.browser-recall/extension` (Load unpacked) |
 | **MCP for AI agents** | The Recall Server's `/mcp` registered with Antigravity, Claude Code, Codex, Cursor, Gemini CLI, VS Code, Windsurf, Claude Desktop (whichever are installed) | each agent's own config |
 
 The installer:
@@ -35,9 +35,14 @@ The installer:
 2. asks which AI provider the agent uses (OpenAI, Anthropic, or any OpenAI-compatible API) and saves the key to `~/.config/browser-recall/settings.json` (mode 600);
 3. starts the Recall Server now and at every login (systemd user service on Linux, LaunchAgent on macOS, Task Scheduler on Windows; no admin needed);
 4. registers the MCP server with every AI agent it finds;
-5. adds the `browser-recall` command and opens the two browser pages that need one click each (Chrome and Brave don't let scripts do these):
-   - `chrome://inspect/#remote-debugging` (or `brave://…`): turn on remote debugging, then click **Allow** when the browser asks;
-   - `chrome://extensions`: turn on **Developer mode**, click **Load unpacked**, pick `~/.browser-recall/extension` (the path is on the clipboard).
+5. adds the `browser-recall` command and, in **every installed Brave, Chrome and Chromium** (`BR_BROWSER=brave` for just one), opens the two pages that need one click each (browsers don't let scripts do these):
+   - `brave://inspect/#remote-debugging` (`chrome://…` in Chrome): turn on remote debugging, then click **Allow** when the browser asks;
+   - `brave://extensions` (`chrome://extensions`): turn on **Developer mode**, click **Load unpacked**, pick `~/.browser-recall/extension` (the path is on the clipboard).
+
+   The server records one browser at a time and tries Brave first (native, snap and flatpak installs, Beta and Nightly too).
+   **Voice in Brave**: Brave has no built-in speech service, so the extension sends the audio to the Recall Server,
+   which transcribes it with your OpenAI key (saved by the installer, or `STT_*` in `~/.config/browser-recall/service.env`).
+   If you pick another provider, the installer offers to add an OpenAI key just for voice.
 
 Then press **Alt+Shift+K** (**Cmd+Shift+K** on Mac) on any page. Run the installer again to update; recordings and settings are kept.
 
