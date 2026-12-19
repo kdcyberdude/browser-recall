@@ -61,7 +61,7 @@ requests from web pages (any `Origin` other than the extension) or with a non-lo
 
 Installer options are environment variables: `BR_PORT=8800`, `BR_REF=<branch>`, `BR_MCP=claude-code,codex` (only these agents),
 `BR_NO_MCP=1`, `BR_NO_AUTOSTART=1`, `BR_PROVIDER=openai BR_API_KEY=…` for a non-interactive install (see the header of
-[install.sh](install.sh)). Server log: `~/.local/share/browser-recall/server.log`.
+[install.sh](install.sh)). Server log: `~/.local/share/browser-recall/server.log`. Extra server environment (e.g. `STT_BASE_URL`, `STT_MODEL`, `STT_API_KEY` for voice in Brave) goes in `~/.config/browser-recall/service.env` as `KEY=VALUE` lines; run `browser-recall restart` after editing it.
 
 ### Repository layout
 
