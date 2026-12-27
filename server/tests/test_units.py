@@ -640,3 +640,107 @@ def test_store_auto_optimization_folding_polling_cap_and_covering_index(tmp_path
     newest = [r[0] for r in st2.db.execute("SELECT url FROM requests ORDER BY last_t DESC LIMIT 3").fetchall()]
     assert newest == ["https://b.test/item/64", "https://b.test/item/63", "https://b.test/item/62"]
     st2.close()
+
+
+def test_cdp_periodic_reconnect_and_persisted_rejection(tmp_path: Path, monkeypatch):
+    import providers as bridge_providers
+    from browser_recall import recorder as cdp_recorder
+
+    st = Store(tmp_path / "cdp_periodic.db")
+    s_path = tmp_path / "settings.json"
+    cfg = bridge_providers.Settings(s_path)
+    assert cfg.cdp_declined is False
+
+    async def fake_discover(_explicit=None):
+        return "ws://127.0.0.1:9222/devtools/browser/test", "Brave (remote debugging, port 9222)", True
+
+    monkeypatch.setattr(cdp_recorder, "_discover_cdp", fake_discover)
+
+    dials: list[int] = []
+    mode = {"step": 0}
+
+    class FakeWS:
+        def __init__(self, hold_evt: asyncio.Event):
+            self._hold = hold_evt
+        async def send(self, _raw):
+            pass
+        async def close(self):
+            self._hold.set()
+        def __aiter__(self):
+            return self
+        async def __anext__(self):
+            await self._hold.wait()
+            raise StopAsyncIteration
+
+    hold_connected = asyncio.Event()
+
+    class FakeConnect:
+        def __init__(self, _url, **_kw):
+            self.n = len(dials) + 1
+            dials.append(self.n)
+        async def __aenter__(self):
+            # Dial 1: unanswered prompt (hangs past reconnect_interval_s -> should re-ask automatically)
+            if self.n == 1:
+                await asyncio.sleep(5.0)
+                raise asyncio.CancelledError()
+            # Dial 2: user clicks Allow -> connects, then disconnects cleanly
+            if self.n == 2:
+                return FakeWS(hold_connected)
+            # Dial 3: automatic retry after disconnect -> user explicitly declines (403)
+            if self.n == 3:
+                raise RuntimeError("server rejected WebSocket connection: HTTP 403")
+            # Dial 4: explicit manual reconnect after decline -> connects
+            hold2 = asyncio.Event()
+            return FakeWS(hold2)
+        async def __aexit__(self, *a):
+            pass
+
+    monkeypatch.setattr(cdp_recorder.websockets, "connect", lambda url, **kw: FakeConnect(url, **kw))
+
+    async def run():
+        rec = cdp_recorder.CDPRecorder(
+            st,
+            declined=cfg.cdp_declined,
+            on_declined=cfg.set_cdp_declined,
+            reconnect_interval_s=0.12,
+        )
+        rec.start()
+        # 1. Dial 1 is unanswered -> after 0.12s, re-asks automatically (Dial 2) and connects!
+        for _ in range(30):
+            if rec.connected and len(dials) == 2:
+                break
+            await asyncio.sleep(0.03)
+        assert rec.connected is True and len(dials) == 2 and cfg.cdp_declined is False
+
+        # 2. Simulate clean disconnect (e.g. Brave closed/restarted) -> auto-retries after 0.12s (Dial 3)
+        hold_connected.set()
+        for _ in range(30):
+            if len(dials) >= 3 and cfg.cdp_declined is True:
+                break
+            await asyncio.sleep(0.03)
+        assert len(dials) == 3
+        assert rec.declined is True and bridge_providers.Settings(s_path).cdp_declined is True
+
+        # 3. Because Dial 3 was explicitly rejected (403), waiting >2x interval must NOT auto-retry!
+        await asyncio.sleep(0.30)
+        assert len(dials) == 3
+        await rec.stop()
+
+        # 4. Restarting recorder with persisted cdp_declined=True must NOT dial automatically!
+        rec2 = cdp_recorder.CDPRecorder(
+            st,
+            declined=bridge_providers.Settings(s_path).cdp_declined,
+            on_declined=cfg.set_cdp_declined,
+            reconnect_interval_s=0.10,
+        )
+        rec2.start()
+        await asyncio.sleep(0.25)
+        assert len(dials) == 3 and rec2.declined is True
+
+        # 5. Manual reconnect clears persisted decline and connects (Dial 4)
+        await rec2.reconnect(timeout=1.0)
+        assert len(dials) == 4 and rec2.connected is True and bridge_providers.Settings(s_path).cdp_declined is False
+        await rec2.stop()
+
+    asyncio.run(run())
+    st.close()

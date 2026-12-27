@@ -160,6 +160,8 @@ class RecallServer:
             on_status=self._on_cdp_status,
             record_incognito=self.settings.record_incognito,
             paused=self.settings.recording_paused,
+            declined=self.settings.cdp_declined,
+            on_declined=self.settings.set_cdp_declined,
         )
         self.start_cdp = start_cdp
         self.cache_dir = Path(cache_dir or os.environ.get("BROWSER_RECALL_CACHE", Path.home() / ".cache/browser-recall/responses"))

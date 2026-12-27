@@ -141,6 +141,7 @@ class Settings:
         self.data.setdefault("endpoints", {})
         self.data.setdefault("record_incognito", False)
         self.data.setdefault("recording_paused", False)
+        self.data.setdefault("cdp_declined", False)
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -166,6 +167,15 @@ class Settings:
         self.data["recording_paused"] = bool(paused)
         self.save()
         return self.recording_paused
+
+    @property
+    def cdp_declined(self) -> bool:
+        return bool(self.data.get("cdp_declined", False))
+
+    def set_cdp_declined(self, declined: bool) -> bool:
+        self.data["cdp_declined"] = bool(declined)
+        self.save()
+        return self.cdp_declined
 
     @property
     def selected(self) -> dict:

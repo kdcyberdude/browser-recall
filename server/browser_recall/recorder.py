@@ -41,6 +41,7 @@ from .snapshot import MAX_HEADER, MAX_OPTIONS, render_snapshot
 from .store import Store, should_record, should_skip_user_response
 
 MAX_BODY_CHARS = 5_000_000
+CDP_RECONNECT_INTERVAL_S = float(os.environ.get("BROWSER_RECALL_CDP_RECONNECT_S", "600"))
 
 # Candidate DevToolsActivePort files written by Brave / Chrome / Chromium when remote debugging is enabled (checked in
 # order: Brave first). Each is the browser's user-data dir: native packages, snap and flatpak on Linux, macOS, Windows.
@@ -299,17 +300,27 @@ class CDPRecorder:
         browser_context_id: str | None = None,
         record_incognito: bool = False,
         paused: bool = False,
+        declined: bool = False,
+        on_declined=None,
+        reconnect_interval_s: float = CDP_RECONNECT_INTERVAL_S,
     ):
         self.store = store
         self.cdp_endpoint = cdp_endpoint
         self._on_status = on_status
+        self._on_declined = on_declined
         self.browser_context_id = browser_context_id
         self.record_incognito = bool(record_incognito)
         self._incognito_contexts: set[str] = set()
         self.ws = None
         self.connected = False
         self.browser_label = ""
-        self.hint = "Enable remote debugging at brave://inspect/#remote-debugging or chrome://inspect/#remote-debugging"
+        self.declined = bool(declined)
+        self.reconnect_interval_s = max(0.0, float(reconnect_interval_s))
+        self.hint = (
+            "Remote debugging was declined — click Reconnect CDP when you want to allow it."
+            if self.declined
+            else "Enable remote debugging at brave://inspect/#remote-debugging or chrome://inspect/#remote-debugging"
+        )
         self.paused = bool(paused)
 
         self._ids = itertools.count(1)
@@ -342,12 +353,24 @@ class CDPRecorder:
             except Exception:
                 pass
 
+    def _set_declined(self, declined: bool):
+        val = bool(declined)
+        if self.declined == val:
+            return
+        self.declined = val
+        if self._on_declined:
+            try:
+                self._on_declined(val)
+            except Exception:
+                pass
+
     def status(self) -> dict:
         return {
             "connected": self.connected,
             "browser": self.browser_label,
             "tabs": len(self._sessions),
             "paused": self.paused,
+            "declined": self.declined,
             "record_incognito": self.record_incognito,
             "hint": "" if self.connected else self.hint,
         }
@@ -373,6 +396,7 @@ class CDPRecorder:
             self._loop_task = asyncio.create_task(self._run_forever())
 
     def trigger_reconnect(self):
+        self._set_declined(False)
         self._fail_streak = 0
         self._reconnect_evt.set()
 
@@ -380,6 +404,7 @@ class CDPRecorder:
         """Trigger a CDP connection attempt (never stacks a second approval popup if one is already pending)."""
         if self.connected or self._awaiting_approval:
             return self.status()
+        self._set_declined(False)
         self._fail_streak = 0
         self._connected_evt.clear()
         self._reconnect_evt.set()
@@ -463,6 +488,17 @@ class CDPRecorder:
 
     async def _run_forever(self):
         while not self._stop:
+            # If user explicitly rejected remote debugging, respect that until they click Reconnect CDP.
+            if self.declined:
+                self.connected = False
+                self._awaiting_approval = False
+                if "declined" not in (self.hint or "").lower():
+                    self.hint = "Remote debugging was declined — click Reconnect CDP when you want to allow it."
+                self._notify_status()
+                self._reconnect_evt.clear()
+                await self._reconnect_evt.wait()
+                continue
+
             ws_url, info, needs_approval = await _discover_cdp(self.cdp_endpoint)
             if not ws_url:
                 self.connected = False
@@ -478,58 +514,113 @@ class CDPRecorder:
                 continue
 
             wait_manual = False
+            wait_periodic = False
+            reprompt_now = False
+            ws_cm = None
+            ws = None
+            health_task: asyncio.Task | None = None
             try:
                 if needs_approval:
                     self._awaiting_approval = True
                     self.hint = f"Click Allow once on the remote debugging prompt in {info}."
                     self._notify_status()
                 print(f"[cdp] connecting to {info} ({ws_url}) approval={needs_approval}", file=sys.stderr, flush=True)
-                # open_timeout=None for approval mode: never time out and abandon a Chrome/Brave dialog
-                # (abandoning a dialog leaves it on screen and queues a second popup on retry).
+                # open_timeout=None for approval mode: never abandon a Chrome/Brave dialog after 15s
+                # (abandoning early stacks popups). If neither Allow nor Disallow is clicked within
+                # reconnect_interval_s (default 10m), we cleanly close the pending handshake and re-ask.
                 # ping_interval=None: never falsely drop an approved browser socket on a missed WS ping.
-                async with websockets.connect(
+                ws_cm = websockets.connect(
                     ws_url,
                     max_size=64 * 1024 * 1024,
                     open_timeout=None if needs_approval else 15,
                     ping_interval=None,
-                ) as ws:
-                    self._awaiting_approval = False
-                    self.ws = ws
-                    self.connected = True
-                    self.browser_label = info
-                    self.hint = ""
-                    self._fail_streak = 0
-                    self._sessions.clear()
-                    self._targets.clear()
-                    self._inflight.clear()
-                    self._connected_evt.set()
-                    self._notify_status()
-                    print(f"[cdp] connected to {info}", file=sys.stderr, flush=True)
-                    self._spawn(self._bootstrap())
-                    async for raw in ws:
-                        try:
-                            self._on_message(json.loads(raw))
-                        except Exception as me:
-                            print(f"[cdp] message handler error: {type(me).__name__}: {me}", file=sys.stderr, flush=True)
+                )
+                if needs_approval and self.reconnect_interval_s > 0:
+                    ws = await asyncio.wait_for(ws_cm.__aenter__(), timeout=self.reconnect_interval_s)
+                else:
+                    ws = await ws_cm.__aenter__()
+
+                self._awaiting_approval = False
+                self._set_declined(False)
+                self.ws = ws
+                self.connected = True
+                self.browser_label = info
+                self.hint = ""
+                self._fail_streak = 0
+                self._sessions.clear()
+                self._targets.clear()
+                self._inflight.clear()
+                self._connected_evt.set()
+                self._notify_status()
+                print(f"[cdp] connected to {info}", file=sys.stderr, flush=True)
+                self._spawn(self._bootstrap())
+
+                if self.reconnect_interval_s > 0:
+                    async def _health_check():
+                        while not self._stop and self.connected and self.ws is ws:
+                            await asyncio.sleep(self.reconnect_interval_s)
+                            if self._stop or not self.connected or self.ws is not ws:
+                                break
+                            try:
+                                await self.send("Browser.getVersion", timeout=5.0)
+                            except asyncio.CancelledError:
+                                break
+                            except Exception as he:
+                                print(f"[cdp] periodic health check failed ({type(he).__name__}: {he}); reconnecting", file=sys.stderr, flush=True)
+                                try:
+                                    await ws.close()
+                                except Exception:
+                                    pass
+                                break
+                    health_task = asyncio.create_task(_health_check())
+
+                async for raw in ws:
+                    try:
+                        self._on_message(json.loads(raw))
+                    except Exception as me:
+                        print(f"[cdp] message handler error: {type(me).__name__}: {me}", file=sys.stderr, flush=True)
                 if needs_approval and not self._stop:
-                    wait_manual = True
-                    self.hint = f"Disconnected from {info} — click Reconnect CDP to connect again."
-                    print(f"[cdp] socket closed cleanly ({info}); waiting for manual reconnect", file=sys.stderr, flush=True)
+                    wait_periodic = True
+                    mins = max(1, int(round(self.reconnect_interval_s / 60)))
+                    self.hint = f"Disconnected from {info} — retrying in {mins}m or click Reconnect CDP."
+                    print(f"[cdp] socket closed cleanly ({info}); will retry automatically in {self.reconnect_interval_s:.0f}s", file=sys.stderr, flush=True)
             except asyncio.CancelledError:
                 break
+            except asyncio.TimeoutError:
+                if needs_approval and self._awaiting_approval:
+                    reprompt_now = True
+                    self.hint = f"No response to remote debugging prompt in {info} — asking again."
+                    print(f"[cdp] approval prompt unanswered after {self.reconnect_interval_s:.0f}s ({info}); re-asking", file=sys.stderr, flush=True)
+                else:
+                    self._fail_streak += 1
+                    self.hint = f"CDP connection timed out: {info}"
             except Exception as e:
                 self._fail_streak += 1
                 err_s = str(e)
                 print(f"[cdp] connection ended ({type(e).__name__}: {err_s}) [{info}]", file=sys.stderr, flush=True)
                 if needs_approval:
-                    wait_manual = True
                     if "403" in err_s or "rejected" in err_s.lower():
+                        self._set_declined(True)
+                        wait_manual = True
                         self.hint = f"Remote debugging was declined in {info} — click Reconnect CDP when you want to allow it."
                     else:
-                        self.hint = f"CDP disconnected ({info}) — click Reconnect CDP to connect again."
+                        wait_periodic = True
+                        mins = max(1, int(round(self.reconnect_interval_s / 60)))
+                        self.hint = f"CDP disconnected ({info}) — retrying in {mins}m or click Reconnect CDP."
                 else:
                     self.hint = f"CDP connection failed ({type(e).__name__}): {info}"
             finally:
+                if health_task is not None and not health_task.done():
+                    health_task.cancel()
+                    try:
+                        await health_task
+                    except BaseException:
+                        pass
+                if ws is not None and ws_cm is not None:
+                    try:
+                        await ws_cm.__aexit__(None, None, None)
+                    except Exception:
+                        pass
                 self._awaiting_approval = False
                 self.ws = None
                 self.connected = False
@@ -543,8 +634,22 @@ class CDPRecorder:
 
             if self._stop:
                 break
-            if wait_manual:
-                # Never auto-retry in approval mode: each new WebSocket pops up another browser modal.
+            if wait_manual or self.declined:
+                # User explicitly declined: never auto-retry until they click Reconnect CDP.
+                self._reconnect_evt.clear()
+                await self._reconnect_evt.wait()
+            elif reprompt_now:
+                # Full reconnect_interval_s already elapsed waiting on unanswered prompt: re-ask immediately.
+                continue
+            elif wait_periodic and self.reconnect_interval_s > 0:
+                # Disconnected without rejection: automatically retry after reconnect_interval_s (default 10m),
+                # or immediately if the user clicks Reconnect CDP.
+                self._reconnect_evt.clear()
+                try:
+                    await asyncio.wait_for(self._reconnect_evt.wait(), self.reconnect_interval_s)
+                except asyncio.TimeoutError:
+                    pass
+            elif wait_periodic:
                 self._reconnect_evt.clear()
                 await self._reconnect_evt.wait()
             else:
