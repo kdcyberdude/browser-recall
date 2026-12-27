@@ -4,6 +4,8 @@
     browser-recall start | stop | restart
     browser-recall logs [-f]              last lines of the server log (-f: follow)
     browser-recall optimize [--no-vacuum] clean noisy/polling rows, rebuild indexes & compact capture.db
+    browser-recall connect                sync live Brave/Chrome CDP endpoint into service.env and restart server
+    browser-recall grant-access           (macOS) open Full Disk Access settings and copy the Python binary path
     browser-recall provider               choose the AI provider / API key again
     browser-recall mcp install [CLIENT ...]    register the MCP server with AI agents (default: all found)
     browser-recall mcp uninstall [CLIENT ...]
@@ -128,6 +130,69 @@ def cmd_status() -> int:
     return 0 if h else 1
 
 
+def _set_service_env(key: str, value: str) -> Path:
+    env_path = Path(os.environ.get("BROWSER_RECALL_ENV", Path.home() / ".config/browser-recall/service.env"))
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    if env_path.is_file():
+        for raw in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = raw.strip()
+            if s and not s.startswith("#") and "=" in s and s.removeprefix("export ").split("=", 1)[0].strip() == key:
+                continue
+            lines.append(raw)
+    lines.append(f"{key}={value}")
+    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        os.chmod(env_path, 0o600)
+    except OSError:
+        pass
+    return env_path
+
+
+def cmd_connect() -> int:
+    import asyncio
+    from browser_recall.recorder import _discover_cdp
+
+    # Ignore any stale CDP_ENDPOINT in env while discovering fresh browser DevToolsActivePort
+    saved = os.environ.pop("CDP_ENDPOINT", None)
+    try:
+        ws_url, label, needs_approval = asyncio.run(_discover_cdp())
+    finally:
+        if saved is not None:
+            os.environ["CDP_ENDPOINT"] = saved
+    if not ws_url:
+        print(f"Could not find a running browser with remote debugging: {label}")
+        return 1
+    env_path = _set_service_env("CDP_ENDPOINT", ws_url)
+    print(f"Saved CDP_ENDPOINT ({label}) -> {env_path}")
+    service("restart")
+    for _ in range(30):
+        if health(info()["port"]):
+            print("Recall Server restarted." + (" Click Allow on the browser remote debugging prompt." if needs_approval else ""))
+            return 0
+        time.sleep(0.5)
+    print("Recall Server did not answer yet; see: browser-recall logs")
+    return 1
+
+
+def cmd_grant_access() -> int:
+    py_bin = os.path.realpath(sys.executable)
+    print(f"Python binary for Full Disk Access:\n  {py_bin}")
+    if IS_MAC:
+        try:
+            subprocess.run(["pbcopy"], input=py_bin.encode(), check=False)
+            print("(Copied path to clipboard — press Cmd+Shift+G and Cmd+V in the file picker.)")
+        except Exception:
+            pass
+        subprocess.run(
+            ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"],
+            check=False,
+        )
+        print("Opened System Settings → Privacy & Security → Full Disk Access.")
+        print("After adding Python there, run: browser-recall restart")
+    return 0
+
+
 def cmd_logs(follow: bool) -> int:
     log = Path(info()["log"])
     if not log.exists():
@@ -170,6 +235,10 @@ def main(argv: list[str]) -> int:
         return rc
     if cmd == "logs":
         return cmd_logs("-f" in rest or "--follow" in rest)
+    if cmd == "connect":
+        return cmd_connect()
+    if cmd == "grant-access":
+        return cmd_grant_access()
     if cmd == "optimize":
         from browser_recall.store import Store
 

@@ -193,15 +193,36 @@ async def _discover_cdp(explicit: str | None = None) -> tuple[str | None, str, b
     target = (explicit or os.environ.get("CDP_ENDPOINT") or "").strip()
     if target:
         if target.startswith(("ws://", "wss://")):
-            return target, f"explicit ({target})", False
-        try:
-            async with httpx.AsyncClient(timeout=2.5) as hc:
-                r = await hc.get(target.rstrip("/") + "/json/version")
-                d = r.json()
-                if d.get("webSocketDebuggerUrl"):
-                    return d["webSocketDebuggerUrl"], d.get("Browser") or target, False
-        except Exception:
-            return None, f"cannot reach {target}", False
+            u = urlsplit(target)
+            if u.hostname in ("127.0.0.1", "localhost", "::1") and u.port:
+                try:
+                    _, w = await asyncio.wait_for(asyncio.open_connection(u.hostname, u.port), 1.0)
+                    w.close()
+                    await w.wait_closed()
+                except Exception:
+                    # Stale explicit loopback port (e.g. browser restarted): fall through to auto-discovery
+                    target = ""
+                else:
+                    needs_approval = True
+                    try:
+                        async with httpx.AsyncClient(timeout=1.0) as hc:
+                            r = await hc.get(f"http://{u.hostname}:{u.port}/json/version")
+                            if r.status_code == 200 and r.json().get("webSocketDebuggerUrl"):
+                                needs_approval = False
+                    except Exception:
+                        pass
+                    return target, f"explicit ({u.hostname}:{u.port})", needs_approval
+            if target:
+                return target, f"explicit ({target})", False
+        else:
+            try:
+                async with httpx.AsyncClient(timeout=2.5) as hc:
+                    r = await hc.get(target.rstrip("/") + "/json/version")
+                    d = r.json()
+                    if d.get("webSocketDebuggerUrl"):
+                        return d["webSocketDebuggerUrl"], d.get("Browser") or target, False
+            except Exception:
+                return None, f"cannot reach {target}", False
 
     # 1. Check DevToolsActivePort files written by chrome://inspect/#remote-debugging
     perm_denied: str | None = None
@@ -254,7 +275,7 @@ async def _discover_cdp(explicit: str | None = None) -> tuple[str | None, str, b
         py_bin = os.path.realpath(sys.executable)
         return (
             None,
-            f"macOS blocked reading {perm_denied} — grant Full Disk Access to {py_bin} in System Settings → Privacy & Security → Full Disk Access (or run the server from Terminal)",
+            f"macOS blocked reading {perm_denied} — run `browser-recall grant-access` to grant Full Disk Access to {py_bin}, or `browser-recall connect` from Terminal",
             False,
         )
     return None, "Enable remote debugging at brave://inspect/#remote-debugging or chrome://inspect/#remote-debugging", False
