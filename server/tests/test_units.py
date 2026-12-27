@@ -517,3 +517,126 @@ def test_recording_pause_blocks_all_db_writes_and_persists(tmp_path: Path):
 
     asyncio.run(run())
     st.close()
+
+
+def test_store_auto_optimization_folding_polling_cap_and_covering_index(tmp_path: Path):
+    st = Store(tmp_path / "opt.db", max_per_url=3, max_per_path=4, max_pages_per_url=2)
+
+    # 1. Covering index check: domains() must use COVERING INDEX on requests (never scan resp_body)
+    plan = "\n".join(
+        str(r) for r in st.db.execute(
+            "EXPLAIN QUERY PLAN SELECT host, COUNT(*), SUM(CASE WHEN kind='document' THEN 1 ELSE 0 END), "
+            "SUM(COALESCE(req_size,0) + COALESCE(resp_size,0)), MAX(last_t) FROM requests GROUP BY host"
+        ).fetchall()
+    )
+    assert "COVERING INDEX requests_host_agg" in plan, plan
+
+    # 2. Noise hosts, noise paths, OPTIONS preflights, and 204 telemetry beacons are skipped for user traffic
+    dropped = st.requests([
+        {"url": "https://one.one.one.one/", "method": "HEAD", "kind": "fetch", "status": 200},
+        {"url": "https://signaler-pa.clients6.google.com/punctual/multi-watch/channel?RID=1", "method": "GET", "kind": "xhr", "status": 200, "resp": "ok"},
+        {"url": "https://abc.edge.sdk.awswaf.com/abc/mp_verify", "method": "POST", "kind": "fetch", "status": 200, "resp": "{}"},
+        {"url": "https://www.youtube.com/youtubei/v1/player/heartbeat?alt=json", "method": "POST", "kind": "xhr", "status": 200, "resp": "{}"},
+        {"url": "https://gemini.google.com/_/BardChatUi/jserror", "method": "POST", "kind": "xhr", "status": 204},
+        {"url": "https://colab.research.google.com/analytics", "method": "POST", "kind": "xhr", "status": 204},
+        {"url": "https://api.example.com/v1/items", "method": "OPTIONS", "kind": "fetch", "status": 204},
+    ])
+    assert dropped == []
+    # Agent calls are NEVER dropped by the user noise filter
+    assert len(st.requests([{"url": "https://one.one.one.one/", "method": "HEAD", "kind": "fetch", "status": 200}], source="agent")) == 1
+
+    # 3. Cross-tab GET & HEAD folding: identical responses across different tab_urls fold into 1 row
+    head_ids = st.requests([
+        {"t": 1.0, "url": "https://app.test/status", "method": "HEAD", "kind": "fetch", "status": 200, "tab_url": "https://a.test"},
+        {"t": 2.0, "url": "https://app.test/status", "method": "HEAD", "kind": "fetch", "status": 200, "tab_url": "https://b.test"},
+    ])
+    assert len(set(head_ids)) == 1
+    assert st.db.execute("SELECT count, last_t FROM requests WHERE id = ?", (head_ids[0],)).fetchone() == (2, 2.0)
+
+    get_ids = st.requests([
+        {"t": 3.0, "url": "https://raw.githubusercontent.com/org/repo/main/f.txt", "method": "GET", "kind": "fetch", "status": 200, "tab_url": "https://t1.test", "resp": "same-body"},
+        {"t": 4.0, "url": "https://raw.githubusercontent.com/org/repo/main/f.txt", "method": "GET", "kind": "fetch", "status": 200, "tab_url": "https://t2.test", "resp": "same-body"},
+    ])
+    assert len(set(get_ids)) == 1
+    assert st.db.execute("SELECT count, last_t FROM requests WHERE id = ?", (get_ids[0],)).fetchone() == (2, 4.0)
+
+    # 4. Header compaction strips duplicate cookie + boilerplate/CSP while preserving req_cookies, auth, csrf, content-type
+    hid = st.requests([{
+        "url": "https://app.test/api/save", "method": "POST", "kind": "fetch", "status": 200,
+        "headers": {
+            "Cookie": "sid=secret", "X-CSRF-Token": "tok123", "Authorization": "Bearer abc",
+            "Content-Type": "application/json", "Sec-CH-UA": '"Brave"', "Sec-Fetch-Mode": "cors",
+            "User-Agent": "Mozilla/5.0", ":authority": "app.test",
+        },
+        "resp_headers": {
+            "Content-Type": "application/json", "Content-Security-Policy": "default-src 'self' " + ("x" * 2000),
+            "Report-To": '{"group":"csp"}', "X-Request-Id": "req-9",
+        },
+        "body": '{"ok":1}', "resp": '{"saved":true}',
+    }])[0]
+    detail = st.request_detail(hid)
+    assert detail["req_cookies"] == "sid=secret"
+    assert "cookie" not in detail["req_headers"] and "sec-ch-ua" not in detail["req_headers"] and "user-agent" not in detail["req_headers"]
+    assert detail["req_headers"]["x-csrf-token"] == "tok123" and detail["req_headers"]["authorization"] == "Bearer abc"
+    assert "content-security-policy" not in detail["resp_headers"] and "report-to" not in detail["resp_headers"]
+    assert detail["resp_headers"]["x-request-id"] == "req-9"
+
+    # 5. User media/JS/CSS XHR responses are skipped, while /api/ and source='agent' are kept
+    kept = st.requests([
+        {"url": "https://cdn.test/chunk/123", "method": "GET", "kind": "xhr", "status": 200, "resp_type": "video/mp4", "resp": "bin"},
+        {"url": "https://cdn.test/pl/live", "method": "GET", "kind": "xhr", "status": 200, "resp_type": "application/x-mpegurl", "resp": "#EXTM3U"},
+        {"url": "https://cdn.test/app", "method": "GET", "kind": "fetch", "status": 200, "resp_type": "text/javascript", "resp": "console.log(1)"},
+        {"url": "https://cdn.test/api/chart", "method": "GET", "kind": "fetch", "status": 200, "resp_type": "image/png", "resp": b"\x89PNG"},
+    ])
+    assert len(kept) == 1
+    assert len(st.requests([{"url": "https://cdn.test/banner", "method": "GET", "kind": "fetch", "status": 200, "resp_type": "image/png", "resp": b"\x89PNG"}], source="agent")) == 1
+
+    # 6. Per-URL rolling cap (3) + Per-path XHR/fetch cap (4) while document navigations are uncapped
+    for i in range(8):
+        st.requests([{"t": 10.0 + i, "url": "http://rl.local/api/state", "method": "GET", "kind": "fetch", "status": 200, "resp": f'{{"step":{i}}}'}])
+    poll_rows = st.db.execute("SELECT resp_body FROM requests WHERE url = 'http://rl.local/api/state' ORDER BY last_t").fetchall()
+    assert [r[0] for r in poll_rows] == ['{"step":5}', '{"step":6}', '{"step":7}']
+
+    for i in range(7):
+        st.requests([{"t": 30.0 + i, "url": f"https://app.test/poll/chan?rid={i}", "method": "GET", "kind": "xhr", "status": 200, "resp": f'{{"n":{i}}}'}])
+    path_rows = st.db.execute("SELECT query_string FROM requests WHERE path = '/poll/chan' ORDER BY last_t").fetchall()
+    assert [r[0] for r in path_rows] == ["rid=3", "rid=4", "rid=5", "rid=6"]
+
+    for i in range(6):
+        st.requests([{"t": 50.0 + i, "url": f"https://app.test/watch?v={i}", "method": "GET", "kind": "document", "status": 200, "resp": f"<html>{i}</html>"}])
+    assert st.db.execute("SELECT COUNT(*) FROM requests WHERE path = '/watch'").fetchone()[0] == 6
+
+    # 7. Page snapshot cap keeps newest 2 distinct snapshots per URL
+    for i in range(4):
+        st.page("https://app.test/", f"<html><body>v{i}</body></html>", title=f"v{i}", t=20.0 + i)
+    pgs = st.db.execute("SELECT title FROM pages WHERE url = 'https://app.test/' ORDER BY t").fetchall()
+    assert [r[0] for r in pgs] == ["v2", "v3"]
+
+    # 8. Historical optimize() cleans pre-existing bloat, compacts headers, enables auto_vacuum=INCREMENTAL
+    st.db.execute(
+        "INSERT INTO requests (t, source, origin, host, method, url, kind, status, req_headers, resp_headers, resp_type, resp_body, resp_size, last_t) "
+        "VALUES (1.0, 'user', 'https://video.twimg.com', 'video.twimg.com', 'GET', 'https://video.twimg.com/seg', 'xhr', 200, '{}', '{}', 'video/mp4', '<binary 99 bytes>', 99, 1.0)"
+    )
+    st.db.execute(
+        "INSERT INTO requests (t, source, origin, host, method, url, kind, status, req_headers, resp_headers, resp_type, resp_body, resp_size, last_t) "
+        "VALUES (2.0, 'user', 'https://old.test', 'old.test', 'GET', 'https://old.test/p', 'fetch', 200, "
+        "'{\"cookie\":\"c=1\",\"x-ok\":\"1\"}', '{\"content-security-policy\":\"huge\",\"content-type\":\"application/json\"}', 'application/json', '{}', 2, 2.0)"
+    )
+    res = st.optimize(vacuum=True)
+    assert res["deleted_noise"] == 1 and res["compacted_headers"] >= 1
+    assert st.db.execute("PRAGMA auto_vacuum").fetchone()[0] == 2  # INCREMENTAL
+    doms = {d["host"]: d for d in st.domains()}
+    assert "rl.local" in doms and doms["rl.local"]["requests"] == 3
+    st.close()
+
+    # 9. WAL-mode prune_to_budget uses exact live pages (immune to WAL growth) and never wipes newer data
+    st2 = Store(tmp_path / "budget.db", max_per_url=0, max_per_path=0, max_db_mb=2)
+    payload = "A" * 50_000
+    for i in range(65):  # ~3.3 MB live
+        st2.requests([{"t": 100.0 + i, "url": f"https://b.test/item/{i}", "method": "GET", "kind": "fetch", "status": 200, "resp": payload}])
+    pruned = st2.prune_to_budget(max_mb=2)
+    remaining = st2.stats()["requests"]
+    assert pruned > 0 and remaining >= 20, f"pruned={pruned}, remaining={remaining}"
+    newest = [r[0] for r in st2.db.execute("SELECT url FROM requests ORDER BY last_t DESC LIMIT 3").fetchall()]
+    assert newest == ["https://b.test/item/64", "https://b.test/item/63", "https://b.test/item/62"]
+    st2.close()

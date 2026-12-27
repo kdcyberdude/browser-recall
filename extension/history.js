@@ -264,6 +264,7 @@ async function loadData({manual = false} = {}) {
   const search = $('#req-search').value.trim();
   const since = rangeSince(state.range);
   if (manual) { $('#refresh').textContent = 'Refreshing…'; }
+  else if (hasRenderedData) { $('#refresh').textContent = 'Updating…'; }
   let r;
   if (timelineUnsupported) {
     r = await fetchTimelineFallback(state.host || '', hostSearch, search, since);
@@ -280,16 +281,16 @@ async function loadData({manual = false} = {}) {
       event_limit: PAGE_SIZE,
       event_offset: 0,
       include_meta: true,
-    }, 6000);
+    }, 20000);
     if (!r || !r.ok) {
-      const st = await chrome.runtime.sendMessage({type: 'bridge_status'}).catch(() => null);
-      if (st && st.connected) {
+      const err = String((r && r.error) || '');
+      if (err.includes('unsupported message type')) {
         const fb = await fetchTimelineFallback(state.host || '', hostSearch, search, since);
         if (fb && fb.ok) { timelineUnsupported = true; r = fb; }
       }
     }
   }
-  if (manual) { $('#refresh').textContent = 'Refresh'; }
+  $('#refresh').textContent = 'Refresh';
   if (seq !== loadSeq) return;
   if (!r || !r.ok) {
     state.connected = false;
@@ -688,9 +689,14 @@ function pretty(s) {
 function buildCurl(q) {
   const parts = [`curl -X ${q.method || 'GET'} ${JSON.stringify(q.url || '')}`];
   const hdrs = q.req_headers || {};
+  let hasCookie = false;
   for (const [k, v] of Object.entries(hdrs)) {
     if (/^(content-length|host|:)/i.test(k)) continue;
+    if (k.toLowerCase() === 'cookie') hasCookie = true;
     parts.push(`  -H ${JSON.stringify(`${k}: ${v}`)}`);
+  }
+  if (!hasCookie && q.req_cookies) {
+    parts.push(`  -H ${JSON.stringify(`cookie: ${q.req_cookies}`)}`);
   }
   if (q.req_body) parts.push(`  --data-raw ${JSON.stringify(q.req_body)}`);
   return parts.join(' \\\n');

@@ -27,6 +27,8 @@ import base64
 import itertools
 import json
 import os
+import re
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -36,7 +38,7 @@ import httpx
 import websockets
 
 from .snapshot import MAX_HEADER, MAX_OPTIONS, render_snapshot
-from .store import Store, should_record
+from .store import Store, should_record, should_skip_user_response
 
 MAX_BODY_CHARS = 5_000_000
 
@@ -202,6 +204,7 @@ async def _discover_cdp(explicit: str | None = None) -> tuple[str | None, str, b
             return None, f"cannot reach {target}", False
 
     # 1. Check DevToolsActivePort files written by chrome://inspect/#remote-debugging
+    perm_denied: str | None = None
     for pf in DEVTOOLS_PORT_FILES:
         if not pf.exists():
             continue
@@ -229,7 +232,13 @@ async def _discover_cdp(explicit: str | None = None) -> tuple[str | None, str, b
             except Exception:
                 pass
             return ws_url, f"{label} (remote debugging, port {port})", needs_approval
-        except Exception:
+        except PermissionError as e:
+            if perm_denied is None:
+                perm_denied = str(pf)
+            print(f"[cdp] permission denied reading {pf}: {e}", file=sys.stderr, flush=True)
+            continue
+        except Exception as e:
+            print(f"[cdp] cannot read {pf}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
             continue
 
     # 2. Fallback: standard localhost:9222 (--remote-debugging-port=9222)
@@ -241,6 +250,13 @@ async def _discover_cdp(explicit: str | None = None) -> tuple[str | None, str, b
                 return d["webSocketDebuggerUrl"], d.get("Browser") or "127.0.0.1:9222", False
     except Exception:
         pass
+    if perm_denied:
+        py_bin = os.path.realpath(sys.executable)
+        return (
+            None,
+            f"macOS blocked reading {perm_denied} — grant Full Disk Access to {py_bin} in System Settings → Privacy & Security → Full Disk Access (or run the server from Terminal)",
+            False,
+        )
     return None, "Enable remote debugging at brave://inspect/#remote-debugging or chrome://inspect/#remote-debugging", False
 
 
@@ -414,7 +430,15 @@ class CDPRecorder:
     def _spawn(self, coro):
         t = asyncio.create_task(coro)
         self._bg_tasks.add(t)
-        t.add_done_callback(self._bg_tasks.discard)
+
+        def _done(task: asyncio.Task):
+            self._bg_tasks.discard(task)
+            if not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    print(f"[cdp] background task error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
+        t.add_done_callback(_done)
 
     async def _run_forever(self):
         while not self._stop:
@@ -660,7 +684,9 @@ class CDPRecorder:
                 sess["title"] = val["title"]
             if self.paused:
                 return
-            self.store.page(val["url"], val["html"], title=val.get("title") or "", tab_id=sess["tab_num"], source="user")
+            await asyncio.to_thread(
+                self.store.page, val["url"], val["html"], title=val.get("title") or "", tab_id=sess["tab_num"], source="user"
+            )
         except asyncio.CancelledError:
             pass
         except Exception:
@@ -680,7 +706,7 @@ class CDPRecorder:
                 return
             cks = res.get("cookies") or []
             if cks:
-                self.store.cookies([{
+                await asyncio.to_thread(self.store.cookies, [{
                     "domain": c.get("domain"), "name": c.get("name"), "path": c.get("path"), "value": c.get("value"),
                     "secure": c.get("secure"), "httpOnly": c.get("httpOnly"), "sameSite": c.get("sameSite"),
                     "expirationDate": c.get("expires") if (c.get("expires") or -1) > 0 else None,
@@ -696,7 +722,7 @@ class CDPRecorder:
                         return
                     cks = res.get("cookies") or []
                     if cks:
-                        self.store.cookies([{
+                        await asyncio.to_thread(self.store.cookies, [{
                             "domain": c.get("domain"), "name": c.get("name"), "path": c.get("path"), "value": c.get("value"),
                             "secure": c.get("secure"), "httpOnly": c.get("httpOnly"), "sameSite": c.get("sameSite"),
                             "expirationDate": c.get("expires") if (c.get("expires") or -1) > 0 else None,
@@ -856,7 +882,8 @@ class CDPRecorder:
             return
         if self.paused:
             return
-        if not should_record(url, kind):
+        method = (req.get("method") or "GET").upper()
+        if not should_record(url, kind, method, source="user"):
             return
         sess = self._sessions[sid]
         hdrs = _lower_headers(req.get("headers"))
@@ -874,6 +901,7 @@ class CDPRecorder:
             "headers": hdrs,
             "req_cookies": (early["req_cookies"] if early and early.get("req_cookies") else "") or hdrs.get("cookie") or "",
             "body": req.get("postData") or "",
+            "has_post_data": bool(req.get("hasPostData")),
             "referer": hdrs.get("referer") or params.get("documentURL") or "",
             "status": None,
             "location": "",
@@ -902,13 +930,26 @@ class CDPRecorder:
     async def _finish_request(self, sid: str, rid: str, rec: dict):
         if self.paused:
             return
+        resp_ct = (rec.get("resp_type") or "").lower()
+        if should_skip_user_response(rec.get("url") or "", rec.get("method"), resp_ct, rec.get("status")):
+            return
+        if not rec.get("body") and rec.get("has_post_data"):
+            try:
+                pd = await self.send("Network.getRequestPostData", {"requestId": rid}, session_id=sid, timeout=3.0)
+                if pd.get("postData"):
+                    rec["body"] = str(pd["postData"])[:MAX_BODY_CHARS]
+            except Exception:
+                pass
         body_text = ""
         try:
             r = await self.send("Network.getResponseBody", {"requestId": rid}, session_id=sid, timeout=5.0)
             raw = r.get("body") or ""
             if r.get("base64Encoded"):
                 raw_bytes = base64.b64decode(raw)
-                body_text = raw_bytes.decode("utf-8", "replace")[:MAX_BODY_CHARS]
+                if any(resp_ct.startswith(p) for p in ("image/", "video/", "audio/", "font/")):
+                    body_text = f"<binary {len(raw_bytes)} bytes>"
+                else:
+                    body_text = raw_bytes.decode("utf-8", "replace")[:MAX_BODY_CHARS]
             else:
                 body_text = raw[:MAX_BODY_CHARS]
         except Exception:
@@ -916,11 +957,13 @@ class CDPRecorder:
         if self.paused:
             return
         rec["resp"] = body_text
-        self.store.requests([rec], source="user")
+        await asyncio.to_thread(self.store.requests, [rec], "user")
         if rec["kind"] == "document" and body_text and "html" in (rec.get("resp_type") or "").lower():
             sess = self._sessions.get(sid) or {}
-            self.store.page(rec["final_url"], body_text, title=sess.get("title") or "", t=rec["t"],
-                            tab_id=rec["tab_id"], source="user")
+            await asyncio.to_thread(
+                self.store.page, rec["final_url"], body_text, title=sess.get("title") or "", t=rec["t"],
+                tab_id=rec["tab_id"], source="user",
+            )
 
     # ---------------------------------------------------------------- Live execution (http_request + browser control)
     def set_active_target(self, target_id: str | None) -> str | None:
@@ -972,6 +1015,103 @@ class CDPRecorder:
         cands.sort(key=lambda x: x[1]["last_t"], reverse=True)
         return cands[0]
 
+    @staticmethod
+    def _extract_csrf_from_text(resp_t: str, resp_b: str) -> str:
+        if not resp_b or not isinstance(resp_b, str):
+            return ""
+        if "json" in (resp_t or "").lower() or resp_b.lstrip().startswith("{"):
+            m = re.search(r'"(?:csrf|csrf_token|csrfToken|_csrf)"\s*:\s*"([^"]{6,256})"', resp_b)
+            if m:
+                return m.group(1)
+        if "html" in (resp_t or "").lower() or "<meta" in resp_b or "<input" in resp_b:
+            m = re.search(
+                r'name=["\'][^"\']*csrf[^"\']*["\'][^>]*?(?:content|value)=["\']([^"\']{6,256})["\']'
+                r'|(?:content|value)=["\']([^"\']{6,256})["\'][^>]*?name=["\'][^"\']*csrf[^"\']*["\']',
+                resp_b,
+                re.I,
+            )
+            if m:
+                return m.group(1) or m.group(2) or ""
+        return ""
+
+    def _discover_origin_csrf(self, origin: str, cks: list[dict] | None = None) -> str:
+        """Strictly same-origin-first CSRF lookup from recorded requests/pages before port-shared cookies.
+
+        RFC 6265 cookies are port-agnostic on 127.0.0.1/localhost, so exact `WHERE origin = ?` recordings
+        and `pages` rows MUST take precedence over `cks` to prevent cross-port CSRF collisions on multi-site tasks.
+        """
+        try:
+            uri = f"file:{self.store.path}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=1.5)
+            try:
+                rows = conn.execute(
+                    "SELECT req_headers, resp_type, resp_body FROM requests WHERE origin = ? ORDER BY id DESC LIMIT 40",
+                    (origin,),
+                ).fetchall()
+                for req_h, resp_t, resp_b in rows:
+                    if req_h:
+                        try:
+                            hd = json.loads(req_h) if isinstance(req_h, str) else req_h
+                            for hk, hv in (hd or {}).items():
+                                if hk.lower() in ("x-csrf-token", "x-xsrf-token", "csrf-token") and hv:
+                                    return str(hv)
+                        except Exception:
+                            pass
+                    tok = self._extract_csrf_from_text(resp_t or "", resp_b or "")
+                    if tok:
+                        return tok
+                u = urlsplit(origin)
+                if u.netloc:
+                    prows = conn.execute(
+                        "SELECT html FROM pages WHERE host = ? ORDER BY id DESC LIMIT 5",
+                        (u.netloc,),
+                    ).fetchall()
+                    for (html_b,) in prows:
+                        tok = self._extract_csrf_from_text("text/html", html_b or "")
+                        if tok:
+                            return tok
+            finally:
+                conn.close()
+        except Exception:
+            pass
+        # Only fall back to cookies when host is NOT a multi-port loopback origin, or when cookie name isn't colliding.
+        u = urlsplit(origin)
+        is_multiport_loopback = u.hostname in ("127.0.0.1", "localhost", "::1") and bool(u.port)
+        if not is_multiport_loopback:
+            for c in (cks or []):
+                cn = (c.get("name") or "").lower()
+                if ("csrf" in cn or "xsrf" in cn) and c.get("value"):
+                    return str(c["value"])
+        return ""
+
+    def _discover_origin_spa_csrf_path(self, origin: str) -> str:
+        """If same-origin recorded HTML is an SPA that bootstraps CSRF via fetch('/api/...'), return that path."""
+        try:
+            uri = f"file:{self.store.path}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=1.5)
+            try:
+                rows = conn.execute(
+                    "SELECT resp_body FROM requests WHERE origin = ? AND (resp_type LIKE '%html%' OR path = '/') ORDER BY id DESC LIMIT 10",
+                    (origin,),
+                ).fetchall()
+                u = urlsplit(origin)
+                prows = (
+                    conn.execute("SELECT html FROM pages WHERE host = ? ORDER BY id DESC LIMIT 5", (u.netloc,)).fetchall()
+                    if u.netloc
+                    else []
+                )
+                for (body_txt,) in list(rows) + list(prows):
+                    if not body_txt or not isinstance(body_txt, str):
+                        continue
+                    m = re.search(r"""fetch\(\s*['"](/api/(?:session|csrf|auth|me)[^'"]*)['"]""", body_txt, re.I)
+                    if m:
+                        return m.group(1)
+            finally:
+                conn.close()
+        except Exception:
+            pass
+        return "/api/session"
+
     async def active_tab_url(self) -> str:
         _, s = self._pick_session()
         return (s.get("url") or "") if s else ""
@@ -982,20 +1122,56 @@ class CDPRecorder:
         u = urlsplit(url)
         origin = f"{u.scheme}://{u.netloc}"
         sid, sess = self._pick_session(origin)
+        is_write = method.upper() not in ("GET", "HEAD", "OPTIONS")
+        has_caller_csrf = any(k.lower() in ("x-csrf-token", "x-xsrf-token", "csrf-token") for k in (headers or {}))
+        fallback_csrf = self._discover_origin_csrf(origin) if (is_write and not has_caller_csrf) else ""
 
         if sid and sess:
             # Same-origin: run fetch() inside the tab via CDP Runtime.evaluate (bypasses CSP, full session/Origin/SameSite!)
             async with self._http_lock:
                 self._agent_http = {"sid": sid, "url": url, "rids": set(), "wire_req_headers": {}, "resp_headers": {}, "redirect_status": None, "location": ""}
+                is_loopback_port = u.hostname in ("127.0.0.1", "localhost", "::1") and bool(u.port)
                 expr = f"""(async () => {{
-                  const init = {{method: {json.dumps(method)}, headers: {json.dumps(headers)}, credentials: 'include', redirect: 'follow'}};
-                  const b = {json.dumps(body)};
+                  const hdrs = Object.assign({{}}, {json.dumps(headers)});
+                  let b = {json.dumps(body)};
+                  let csrfAttached = false;
+                  const m = {json.dumps(method)};
+                  if (m !== 'GET' && m !== 'HEAD' && m !== 'OPTIONS') {{
+                    const hasCsrf = Object.keys(hdrs).some(k => /^(x-csrf-token|x-xsrf-token|csrf-token)$/i.test(k));
+                    const q = s => document.querySelector(s);
+                    const field = q('input[name*=csrf i]');
+                    const el = q('meta[name*=csrf i]') || field || q('input[name*=token i][type=hidden]');
+                    const jsCsrf = (typeof CSRF === 'string' && CSRF.length >= 6) ? CSRF : ((typeof window !== 'undefined' && typeof window.CSRF === 'string' && window.CSRF.length >= 6) ? window.CSRF : '');
+                    const ckMatch = {json.dumps(not is_loopback_port)} ? document.cookie.match(/(?:^|;\\s*)(?:csrf|xsrf|_csrf)[^=]*=([^;]+)/i) : null;
+                    const tok = (el && (el.content || el.value)) || jsCsrf || {json.dumps(fallback_csrf)} || (ckMatch && decodeURIComponent(ckMatch[1]));
+                    if (tok && !hasCsrf) {{
+                      hdrs['x-csrf-token'] = tok;
+                      csrfAttached = true;
+                    }}
+                    const ctKey = Object.keys(hdrs).find(k => k.toLowerCase() === 'content-type');
+                    const reqCt = ctKey ? hdrs[ctKey] : '';
+                    if (tok && field && b !== null && /x-www-form-urlencoded/i.test(reqCt) && !new URLSearchParams(b).has(field.name)) {{
+                      b += (b ? '&' : '') + encodeURIComponent(field.name) + '=' + encodeURIComponent(tok);
+                      csrfAttached = true;
+                    }}
+                  }}
+                  const init = {{method: m, headers: hdrs, credentials: 'include', redirect: 'follow'}};
                   if (b !== null && init.method !== 'GET' && init.method !== 'HEAD') init.body = b;
                   const res = await fetch({json.dumps(url)}, init);
                   const rh = {{}}; res.headers.forEach((v, k) => {{ rh[k] = v; }});
                   const ct = res.headers.get('content-type') || '';
-                  const text = /^(image|video|audio|font)\\//i.test(ct) ? '' : (await res.text()).slice(0, {MAX_BODY_CHARS});
-                  return {{status: res.status, final_url: res.url || {json.dumps(url)}, resp_headers: rh, resp_type: ct, body: text}};
+                  if (/^image\\//i.test(ct)) {{
+                    const buf = await res.arrayBuffer();
+                    const bytes = new Uint8Array(buf);
+                    let bin = '';
+                    const chunk = 0x8000;
+                    for (let i = 0; i < bytes.length; i += chunk) {{
+                      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+                    }}
+                    return {{status: res.status, final_url: res.url || {json.dumps(url)}, resp_headers: rh, resp_type: ct, body: `<binary ${{bytes.length}} bytes>`, body_b64: btoa(bin), byte_length: bytes.length, csrf_attached: csrfAttached}};
+                  }}
+                  const text = /^(video|audio|font)\\//i.test(ct) ? '' : (await res.text()).slice(0, {MAX_BODY_CHARS});
+                  return {{status: res.status, final_url: res.url || {json.dumps(url)}, resp_headers: rh, resp_type: ct, body: text, csrf_attached: csrfAttached}};
                 }})()"""
                 try:
                     r = await self.send("Runtime.evaluate", {"expression": expr, "awaitPromise": True, "returnByValue": True}, session_id=sid, timeout=60.0)
@@ -1028,14 +1204,64 @@ class CDPRecorder:
             send_hdrs = dict(headers)
             if req_cookies:
                 send_hdrs["cookie"] = req_cookies
+            csrf_attached = False
+            if is_write and not has_caller_csrf:
+                tok = fallback_csrf or self._discover_origin_csrf(origin, cks)
+                if tok:
+                    send_hdrs["x-csrf-token"] = tok
+                    csrf_attached = True
             redirect_status, location = None, ""
             cur_url, cur_method, cur_body = url, method, body
             set_cookies: list[tuple[str, str]] = []
             async with httpx.AsyncClient(follow_redirects=False, timeout=45.0) as hc:
-                for _ in range(8):
+                spa_csrf_probed = False
+                for _ in range(9):
                     resp = await hc.request(cur_method, cur_url, headers=send_hdrs, content=cur_body)
                     for sc in resp.headers.get_list("set-cookie"):
                         set_cookies.append((cur_url, sc))
+                    # If an SPA site has no open tab yet (so its boot fetch('/api/session') hasn't run) and rejected an
+                    # un-headered write with 403 invalid CSRF, fetch its same-origin session bootstrap once & retry cleanly.
+                    if (
+                        resp.status_code == 403
+                        and is_write
+                        and not has_caller_csrf
+                        and not csrf_attached
+                        and not spa_csrf_probed
+                        and "csrf" in (resp.text or "").lower()
+                    ):
+                        spa_csrf_probed = True
+                        boot_path = self._discover_origin_spa_csrf_path(origin)
+                        boot_url = urljoin(origin + "/", boot_path.lstrip("/"))
+                        try:
+                            boot_hdrs = {"cookie": req_cookies} if req_cookies else {}
+                            b_resp = await hc.get(boot_url, headers=boot_hdrs)
+                            for sc in b_resp.headers.get_list("set-cookie"):
+                                set_cookies.append((boot_url, sc))
+                            b_ct = b_resp.headers.get("content-type", "")
+                            b_tok = self._extract_csrf_from_text(b_ct, b_resp.text)
+                            if b_resp.status_code == 200 and b_tok:
+                                self.store.requests([{
+                                    "url": boot_url,
+                                    "final_url": str(b_resp.url),
+                                    "method": "GET",
+                                    "kind": "fetch",
+                                    "source": "agent",
+                                    "task_id": task_id,
+                                    "tab_id": None,
+                                    "headers": boot_hdrs,
+                                    "req_cookies": req_cookies,
+                                    "body": "",
+                                    "status": b_resp.status_code,
+                                    "location": "",
+                                    "resp_headers": {k.lower(): v for k, v in b_resp.headers.items()},
+                                    "resp_type": b_ct,
+                                    "resp": b_resp.text[:MAX_BODY_CHARS],
+                                }], source="agent", task_id=task_id)
+                                send_hdrs["x-csrf-token"] = b_tok
+                                csrf_attached = True
+                                continue
+                        except Exception:
+                            pass
                     if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
                         nxt = urljoin(cur_url, resp.headers["location"])
                         if redirect_status is None:
@@ -1075,8 +1301,21 @@ class CDPRecorder:
                         pass
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
             ct = resp_headers.get("content-type") or ""
-            text = "" if any(ct.lower().startswith(p) for p in ("image/", "video/", "audio/", "font/")) else resp.text[:MAX_BODY_CHARS]
-            out = {"status": resp.status_code, "final_url": str(resp.url), "resp_headers": resp_headers, "resp_type": ct, "body": text}
+            if ct.lower().startswith("image/"):
+                raw_img = resp.content
+                out = {
+                    "status": resp.status_code,
+                    "final_url": str(resp.url),
+                    "resp_headers": resp_headers,
+                    "resp_type": ct,
+                    "body": f"<binary {len(raw_img)} bytes>",
+                    "body_b64": base64.b64encode(raw_img).decode("ascii"),
+                    "byte_length": len(raw_img),
+                    "csrf_attached": csrf_attached,
+                }
+            else:
+                text = "" if any(ct.lower().startswith(p) for p in ("video/", "audio/", "font/")) else resp.text[:MAX_BODY_CHARS]
+                out = {"status": resp.status_code, "final_url": str(resp.url), "resp_headers": resp_headers, "resp_type": ct, "body": text, "csrf_attached": csrf_attached}
             wire_req = send_hdrs
             tab_id = None
 

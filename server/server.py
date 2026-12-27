@@ -512,9 +512,26 @@ def create_app(srv: RecallServer | None = None) -> FastAPI:
     async def lifespan(_app: FastAPI):
         if srv.start_cdp:
             srv.cdp.start()
+
+        async def _maint_loop():
+            while True:
+                await asyncio.sleep(900)
+                try:
+                    await asyncio.to_thread(srv.store.maintain)
+                except asyncio.CancelledError:
+                    break
+                except Exception:
+                    pass
+
+        maint_task = asyncio.create_task(_maint_loop())
         try:
             yield
         finally:
+            maint_task.cancel()
+            try:
+                await maint_task
+            except BaseException:
+                pass
             await srv.cdp.stop()
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -524,6 +541,7 @@ def create_app(srv: RecallServer | None = None) -> FastAPI:
     def health():
         return {
             "ok": True,
+            "pid": os.getpid(),
             "selected": srv.settings.selected,
             "cdp": srv.cdp.status(),
             "capture": srv.store.stats(),

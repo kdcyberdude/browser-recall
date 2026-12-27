@@ -13,6 +13,8 @@ if __name__ == "__main__":
     s = Store()
     if cmd == "stats":
         print(json.dumps(s.stats(), indent=2))
+    elif cmd == "optimize":
+        print(json.dumps(s.optimize(vacuum="--no-vacuum" not in sys.argv), indent=2))
     elif cmd == "clear":
         s.clear(sys.argv[2] if len(sys.argv) > 2 else None)
         print("cleared")
@@ -24,4 +26,4 @@ if __name__ == "__main__":
             n = s.export(f, float(opt("--since") or 0), opt("--origin"))
         print(f"exported {n} requests", file=sys.stderr)
     else:
-        sys.exit("usage: capture.py [stats | clear [HOST] | export OUT.jsonl [--since EPOCH] [--origin ORIGIN]]")
+        sys.exit("usage: capture.py [stats | optimize [--no-vacuum] | clear [HOST] | export OUT.jsonl [--since EPOCH] [--origin ORIGIN]]")

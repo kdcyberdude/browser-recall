@@ -522,6 +522,22 @@ class RecallService:
             return f"{self.display_cache_prefix.rstrip('/')}/{filename}"
         return str(p)
 
+    def _save_cache_bytes(self, filename: str, data: bytes) -> str:
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        p = self.cache_dir / filename
+        p.write_bytes(data)
+        if self.cache_uid is not None:
+            try:
+                os.chown(self.cache_dir, self.cache_uid, self.cache_uid)
+                os.chmod(self.cache_dir, 0o755)
+                os.chown(p, self.cache_uid, self.cache_uid)
+                os.chmod(p, 0o644)
+            except OSError:
+                pass
+        if self.display_cache_prefix is not None:
+            return f"{self.display_cache_prefix.rstrip('/')}/{filename}"
+        return str(p)
+
     # ---------------------------------------------------------------- query
     async def query(self, sql: str, max_rows: int = QUERY_MAX_ROWS_DEFAULT) -> str:
         self.n_queries += 1
@@ -759,13 +775,30 @@ class RecallService:
                 lines.append(f"{hk}: {resp_headers[hk][:200]}")
         if location and "location" not in resp_headers:
             lines.append(f"location: {location[:200]}")
-        lines.append(f"size: {len(raw_body):,} chars")
+        if res.get("csrf_attached"):
+            lines.append("csrf_attached: true")
 
         ct_low = resp_type.lower()
+        tag_id = str(req_id) if req_id is not None else str(self.n_requests)
+        body_b64 = res.get("body_b64")
+        if body_b64 and ct_low.startswith("image/"):
+            import base64 as _b64
+            img_bytes = _b64.b64decode(body_b64)
+            sub_ct = ct_low.split(";", 1)[0].split("/", 1)[-1].strip()
+            ext_map = {"jpeg": "jpg", "svg+xml": "svg", "png": "png", "webp": "webp", "gif": "gif", "bmp": "bmp"}
+            ext = ext_map.get(sub_ct, "png")
+            saved = self._save_cache_bytes(f"req_{tag_id}.{ext}", img_bytes)
+            lines.append(f"size: {len(img_bytes):,} bytes")
+            lines.append(f"saved_to: {saved}")
+            lines.append("")
+            lines.append(f"hint: Image saved to {saved} — call `read` on {saved} to inspect it visually.")
+            return "\n".join(lines)
+
+        lines.append(f"size: {len(raw_body):,} chars")
+
         body_strip = raw_body.lstrip()
         is_json = "json" in ct_low or (not ct_low and body_strip.startswith(("{", "[")))
         is_html = "html" in ct_low or body_strip.lower().startswith(("<!doctype", "<html"))
-        tag_id = str(req_id) if req_id is not None else str(self.n_requests)
 
         if is_json and raw_body:
             try:

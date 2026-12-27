@@ -3,6 +3,7 @@
     browser-recall status                 server, browser (CDP) connection, AI provider, Recall DB, MCP registrations
     browser-recall start | stop | restart
     browser-recall logs [-f]              last lines of the server log (-f: follow)
+    browser-recall optimize [--no-vacuum] clean noisy/polling rows, rebuild indexes & compact capture.db
     browser-recall provider               choose the AI provider / API key again
     browser-recall mcp install [CLIENT ...]    register the MCP server with AI agents (default: all found)
     browser-recall mcp uninstall [CLIENT ...]
@@ -67,6 +68,10 @@ def service(action: str) -> int:
         plist = str(Path.home() / f"Library/LaunchAgents/{d['label']}.plist")
         if action == "restart":
             subprocess.run(["launchctl", "bootout", target], capture_output=True)
+            for _ in range(20):
+                if subprocess.run(["launchctl", "print", target], capture_output=True).returncode != 0:
+                    break
+                time.sleep(0.2)
         if subprocess.run(["launchctl", "print", target], capture_output=True).returncode != 0:
             return run("launchctl", "bootstrap", f"gui/{os.getuid()}", plist)
         return run("launchctl", "kickstart", "-k", target)
@@ -109,7 +114,8 @@ def cmd_status() -> int:
         print("NOT RUNNING  (browser-recall start; log: browser-recall logs)")
     else:
         cdp, cap, sel = h.get("cdp", {}), h.get("capture", {}), h.get("selected", {})
-        print("running")
+        pid_txt = f" (pid {h['pid']})" if h.get("pid") else ""
+        print(f"running{pid_txt}")
         print(f"Browser (CDP)   {('connected: ' + cdp.get('browser', '')) if cdp.get('connected') else 'not connected: ' + (cdp.get('hint') or '')}"
               + ("  [recording paused]" if cdp.get("paused") else ""))
         print(f"AI provider     {sel.get('provider')} · {sel.get('model') or '(no model)'}")
@@ -164,6 +170,17 @@ def main(argv: list[str]) -> int:
         return rc
     if cmd == "logs":
         return cmd_logs("-f" in rest or "--follow" in rest)
+    if cmd == "optimize":
+        from browser_recall.store import Store
+
+        res = Store().optimize(vacuum="--no-vacuum" not in rest)
+        before_mb = round(res["before_bytes"] / 1e6, 1)
+        after_mb = round(res["after_bytes"] / 1e6, 1)
+        print(f"Optimized Recall DB: {before_mb} MB -> {after_mb} MB "
+              f"(noise={res['deleted_noise']}, folded={res['folded_dups']}, "
+              f"polling={res['trimmed_polling']}, headers={res['compacted_headers']}, "
+              f"pages={res['trimmed_pages']}, budget={res['pruned_budget']})")
+        return 0
     if cmd == "provider":
         rc = subprocess.run([sys.executable, str(HERE / "setup_provider.py")], cwd=str(HERE)).returncode
         if rc == 0 and health(info()["port"]):
